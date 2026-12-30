@@ -271,20 +271,32 @@ private fun ProgressBannerCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("$title · $pct%", color = MatrixAccent, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                    Text(stage.ifBlank { "Procesando..." }, color = MatrixMuted, fontSize = 11.sp)
-                }
-                if (canCancel) {
-                    OutlinedButton(
-                        onClick = onCancel,
-                        border = BorderStroke(1.dp, MatrixError),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
-                    ) {
-                        Text("Cancelar", color = MatrixError, fontSize = 11.sp)
-                    }
-                }
+                Text(
+                    text = title,
+                    color = MatrixAccent,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "$pct%",
+                    color = MatrixAccent,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace
+                )
             }
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = stage.ifBlank { "Procesando..." },
+                color = MatrixMuted,
+                fontSize = 11.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
             Spacer(Modifier.height(10.dp))
             LinearProgressIndicator(
                 progress = { progress.coerceIn(0f, 1f) },
@@ -292,6 +304,25 @@ private fun ProgressBannerCard(
                 color = MatrixAccent,
                 trackColor = MatrixBorder,
             )
+            if (canCancel) {
+                Spacer(Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = onCancel,
+                    modifier = Modifier.fillMaxWidth().height(40.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, MatrixError),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = "Cancelar carga",
+                        color = MatrixError,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
         }
     }
 }
@@ -439,12 +470,19 @@ private fun WelcomeHero(
         }
 
         Spacer(Modifier.height(12.dp))
+        Text(
+            text = "Memoria de conversación (contexto): ${state.settings.preset.subtitle}",
+            color = MatrixMuted,
+            fontSize = 11.sp,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(Modifier.height(6.dp))
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             PerfPreset.entries.forEach { preset ->
                 FilterChip(
                     selected = state.settings.preset == preset,
                     onClick = { onSelectPreset(preset) },
-                    label = { Text(preset.title, fontSize = 12.sp) },
+                    label = { Text(preset.title, fontSize = 12.sp, maxLines = 1, softWrap = false) },
                     modifier = Modifier.weight(1f),
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = MatrixUserBubble,

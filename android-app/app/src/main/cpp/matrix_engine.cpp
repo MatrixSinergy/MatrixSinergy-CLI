@@ -129,26 +129,11 @@ void MatrixEngine::initBackends(const std::string& backend_dir) {
         }
     }, nullptr);
 #endif
-    // Cargar SOLO plugins libggml-cpu*.so (despacho dinamico ARMv8.0 -> ARMv9.2).
-    // Evita cargar libggml-vulkan.so que causa SIGSEGV en drivers Mali (TB350FU/TB321FU).
-    bool loaded_any = false;
+    // Usar el selector nativo best_score de ggml (libggml-vulkan.so no esta en el APK).
+    // Garantiza cargar SOLO el backend CPU mas rapido (ej. armv8.2_2 DOTPROD+FP16 en TB350FU).
     if (!backend_dir.empty()) {
-        if (DIR* d = ::opendir(backend_dir.c_str())) {
-            while (struct dirent* ent = ::readdir(d)) {
-                const std::string name = ent->d_name;
-                if (name.rfind("libggml-cpu", 0) == 0 &&
-                    name.size() > 3 && name.compare(name.size() - 3, 3, ".so") == 0) {
-                    const std::string full = backend_dir + "/" + name;
-                    if (ggml_backend_load(full.c_str()) != nullptr) {
-                        loaded_any = true;
-                        MLOGI("Backend CPU cargado: %s", name.c_str());
-                    }
-                }
-            }
-            ::closedir(d);
-        }
-    }
-    if (!loaded_any) {
+        ggml_backend_load_all_from_path(backend_dir.c_str());
+    } else {
         ggml_backend_load_all();
     }
     llama_backend_init();
@@ -327,11 +312,6 @@ bool MatrixEngine::loadFromFd(
         return false;
     }
 
-    // Tecnica de asset streaming: sugerir lectura secuencial inicial al kernel para acelerar la carga
-#if defined(POSIX_FADV_SEQUENTIAL)
-    ::posix_fadvise(use_fd, static_cast<off_t>(p.data_offset), static_cast<off_t>(p.data_size), POSIX_FADV_SEQUENTIAL);
-#endif
-
     FILE* fp = ::fdopen(use_fd, "rb");
     if (!fp) {
         ::close(use_fd);
@@ -339,7 +319,7 @@ bool MatrixEngine::loadFromFd(
         return false;
     }
 
-    // Forzar lista explicita de dispositivo CPU para que nunca toque un backend GPU no deseado
+    // Forzar lista explicita de dispositivo CPU
     ggml_backend_dev_t cpu_only_devs[2] = {
         ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU),
         nullptr
@@ -354,7 +334,10 @@ bool MatrixEngine::loadFromFd(
         llama_model_params mparams = llama_model_default_params();
         mparams.devices = cpu_only_devs[0] ? cpu_only_devs : nullptr;
         mparams.n_gpu_layers = 0;
-        // Zero-copy Asset Pack estricto (--no-repack): mantiene el modelo en RssFile paginable sin Swap
+        // Streaming bajo demanda estilo motor de videojuegos (mmap zero-copy + lazy tensors)
+        mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
+        mparams.lazy_mode = LLAMA_LAZY_MODE_ON;
+        mparams.check_tensors = false;
         mparams.use_extra_bufts = use_repack;
         mparams.progress_callback = g_llama_progress_cb;
         mparams.progress_callback_user_data = &prog_bridge;

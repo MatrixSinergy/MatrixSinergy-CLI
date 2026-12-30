@@ -34,9 +34,9 @@ enum class PerfPreset(
     val nBatch: Int,
     val nUbatch: Int,
 ) {
-    ECO("2K · Eco", "4 GB RAM (CAT S52) · Zero-copy Asset", 2048, 256, 64),
-    BALANCED("4K · Asset", "6 GB RAM · Zero-copy Asset", 4096, 512, 128),
-    PRO("8K · Largo", "Sesiones largas · Zero-copy Asset", 8192, 512, 128),
+    ECO("Chat 2K", "Contexto corto · Ideal 4 GB RAM", 2048, 256, 64),
+    BALANCED("Chat 4K", "Contexto medio · Ideal 6 GB RAM", 4096, 512, 128),
+    PRO("Chat 8K", "Contexto amplio · Chats largos", 8192, 512, 128),
 }
 
 /**
