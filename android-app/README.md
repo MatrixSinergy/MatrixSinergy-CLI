@@ -22,7 +22,8 @@ cmake --build build_native
 ./build_native/test_native_core ~/assetpack_exp/coordinador-4b.pak
 ```
 
-## Compilar el APK ARM64
+## Compilar y descargar el APK ARM64
 
 - En **Android Studio**: abrir `MatrixSinergy-App/`, clonar `llama.cpp` en `third_party/llama.cpp` (opcional para inferencia completa) y ejecutar **Build APK**.
-- En **GitHub Actions**: el workflow `.github/workflows/build-apk.yml` clona `llama.cpp`, configura NDK 27 + CMake y genera el artefacto `MatrixSinergy-arm64-debug-apk` automáticamente en cada `push` a `main`.
+- En **GitHub Actions**: `.github/workflows/build-apk.yml` compila en cada `push` a `main` que cambie `android-app/`; también se puede iniciar manualmente.
+- **Descarga directa**: [MatrixSinergy-arm64-debug.apk](https://github.com/MatrixSinergy/MatrixSinergy-CLI/releases/download/apk-latest/MatrixSinergy-arm64-debug.apk). El workflow actualiza este enlace al terminar cada compilación correcta. También conserva el APK como artefacto de Actions.
