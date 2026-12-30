@@ -2,6 +2,7 @@ package com.matrixsinergy.app.engine
 
 import android.content.Context
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -9,15 +10,12 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.CharBuffer
 import java.nio.charset.CharsetDecoder
 import java.nio.charset.CodingErrorAction
 
-/**
- * Decodificador UTF-8 incremental: evita caracteres corruptos cuando un token BPE
- * parte una secuencia multibyte (acentos en espanol, emojis) entre dos chunks.
- */
 private class IncrementalUtf8Decoder {
     private val decoder: CharsetDecoder = Charsets.UTF_8.newDecoder()
         .onMalformedInput(CodingErrorAction.REPLACE)
@@ -50,17 +48,16 @@ private class IncrementalUtf8Decoder {
     }
 }
 
-/**
- * Puente JNI directo con libmatrix_engine.so.
- * Soporta despacho dinamico de backends (GPU Vulkan + variantes CPU armv8.0/8.2/8.6)
- * y montaje zero-copy de cualquier .gguf o .pak mediante ParcelFileDescriptor.
- */
 class NativeEngine {
 
     companion object {
         init {
             System.loadLibrary("matrix_engine")
         }
+    }
+
+    interface LoadProgressCallback {
+        fun onProgress(progress: Float, stage: String)
     }
 
     interface NativeStreamCallback {
@@ -74,25 +71,41 @@ class NativeEngine {
             generatedTokens: Int,
             tokensPerSec: Double,
             cancelled: Boolean,
-            usedGpu: Boolean,
         )
         fun onError(message: String)
     }
 
     private external fun nativeInit(backendDir: String)
     private external fun nativeGetTopology(): String
-    private external fun nativeHasGpu(): Boolean
     private external fun nativeLoadFromFd(
         fd: Int,
         nCtx: Int,
         nBatch: Int,
         nUbatch: Int,
-        useVulkan: Boolean,
-        gpuLayers: Int,
+        threadsOverride: Int,
+        repackWeights: Boolean,
+        enableThinking: Boolean,
+        kvType: String,
         temperature: Float,
+        topP: Float,
+        topK: Int,
+        repeatPenalty: Float,
+        maxTokens: Int,
+        systemPrompt: String,
+        progressCb: LoadProgressCallback?,
     ): String
+    private external fun nativeUpdateRuntimeConfig(
+        temperature: Float,
+        topP: Float,
+        topK: Int,
+        repeatPenalty: Float,
+        maxTokens: Int,
+        enableThinking: Boolean,
+        systemPrompt: String,
+    )
     private external fun nativeGenerate(prompt: String, callback: NativeStreamCallback)
     private external fun nativeClearHistory()
+    private external fun nativeSetHistory(roles: Array<String>, contents: Array<String>)
     private external fun nativeCancel()
     private external fun nativeSleepIdle()
     private external fun nativeUnloadCold()
@@ -105,42 +118,99 @@ class NativeEngine {
 
     fun getTopologySummary(): String = nativeGetTopology()
 
-    fun hasGpu(): Boolean = nativeHasGpu()
-
     fun getState(): EngineState = EngineState.fromCode(nativeGetState())
+
+    fun updateRuntimeConfig(s: EngineSettings) {
+        nativeUpdateRuntimeConfig(
+            temperature = s.temperature,
+            topP = s.topP,
+            topK = s.topK,
+            repeatPenalty = s.repeatPenalty,
+            maxTokens = s.maxTokens,
+            enableThinking = s.enableThinking,
+            systemPrompt = s.systemPrompt,
+        )
+    }
+
+    suspend fun loadModelFromFile(
+        file: File,
+        settings: EngineSettings,
+        onProgress: (Float, String) -> Unit,
+    ): Result<ModelDescriptor> = withContext(Dispatchers.IO) {
+        if (!file.isFile) {
+            return@withContext Result.failure(IllegalStateException("Archivo no encontrado: ${file.name}"))
+        }
+        val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+        loadFromPfd(pfd, Uri.fromFile(file).toString(), file.name, settings, onProgress)
+    }
 
     suspend fun loadModelFromUri(
         context: Context,
         uri: Uri,
         displayName: String,
-        nCtx: Int = 4096,
-        nBatch: Int = 512,
-        nUbatch: Int = 128,
-        useVulkan: Boolean = true,
-        gpuLayers: Int = 99,
-        temperature: Float = 0.2f,
+        settings: EngineSettings,
+        onProgress: (Float, String) -> Unit,
     ): Result<ModelDescriptor> = withContext(Dispatchers.IO) {
-        val pfd = context.contentResolver.openFileDescriptor(uri, "r")
-            ?: return@withContext Result.failure(
-                IllegalStateException("No se pudo abrir el descriptor del archivo")
+        val pfd = try {
+            context.contentResolver.openFileDescriptor(uri, "r")
+        } catch (e: Exception) {
+            return@withContext Result.failure(
+                IllegalStateException("Error abriendo archivo SAF: ${e.message}")
             )
+        } ?: return@withContext Result.failure(
+            IllegalStateException("No se pudo abrir el descriptor del archivo")
+        )
+        loadFromPfd(pfd, uri.toString(), displayName, settings, onProgress)
+    }
+
+    private fun loadFromPfd(
+        pfd: ParcelFileDescriptor,
+        uriStr: String,
+        displayName: String,
+        s: EngineSettings,
+        onProgress: (Float, String) -> Unit,
+    ): Result<ModelDescriptor> {
         val fd = pfd.detachFd()
-        val raw = nativeLoadFromFd(fd, nCtx, nBatch, nUbatch, useVulkan, gpuLayers, temperature)
-        if (raw.startsWith("OK:")) {
+        val cb = object : LoadProgressCallback {
+            override fun onProgress(progress: Float, stage: String) {
+                onProgress(progress, stage)
+            }
+        }
+        val raw = nativeLoadFromFd(
+            fd = fd,
+            nCtx = s.nCtx,
+            nBatch = s.nBatch,
+            nUbatch = s.nUbatch,
+            threadsOverride = s.threadsOverride,
+            repackWeights = s.repackWeights,
+            enableThinking = s.enableThinking,
+            kvType = s.kvType,
+            temperature = s.temperature,
+            topP = s.topP,
+            topK = s.topK,
+            repeatPenalty = s.repeatPenalty,
+            maxTokens = s.maxTokens,
+            systemPrompt = s.systemPrompt,
+            progressCb = cb,
+        )
+        return if (raw.startsWith("OK:")) {
             val parts = raw.removePrefix("OK:").split("|")
             val entry = parts.getOrNull(0) ?: displayName
             val size = parts.getOrNull(1)?.toLongOrNull() ?: 0L
             val tensors = parts.getOrNull(2)?.toLongOrNull() ?: 0L
-            val usedGpu = parts.getOrNull(3) == "1"
+            val ggufV = parts.getOrNull(3)?.toIntOrNull() ?: 3
+            val fmt = parts.getOrNull(4)?.toIntOrNull() ?: 1
             Result.success(
                 ModelDescriptor(
-                    uriString = uri.toString(),
+                    uriString = uriStr,
                     displayName = displayName,
                     entryName = entry,
                     sizeBytes = size,
                     tensorCount = tensors,
-                    nCtx = nCtx,
-                    usedGpu = usedGpu,
+                    ggufVersion = ggufV,
+                    isPak = (fmt == 2),
+                    nCtx = s.nCtx,
+                    repackWeights = s.repackWeights,
                 )
             )
         } else {
@@ -171,7 +241,6 @@ class NativeEngine {
                 generatedTokens: Int,
                 tokensPerSec: Double,
                 cancelled: Boolean,
-                usedGpu: Boolean,
             ) {
                 val remThink = thinkDec.flush()
                 if (remThink.isNotEmpty()) trySend(StreamEvent.Thinking(remThink))
@@ -186,7 +255,6 @@ class NativeEngine {
                         generatedTokens = generatedTokens,
                         tokensPerSec = tokensPerSec,
                         cancelled = cancelled,
-                        usedGpu = usedGpu,
                     )
                 )
                 close()
@@ -200,6 +268,12 @@ class NativeEngine {
         nativeGenerate(prompt, cb)
         awaitClose { nativeCancel() }
     }.flowOn(Dispatchers.IO)
+
+    fun setHistory(pairs: List<Pair<String, String>>) {
+        val roles = pairs.map { it.first }.toTypedArray()
+        val contents = pairs.map { it.second }.toTypedArray()
+        nativeSetHistory(roles, contents)
+    }
 
     fun clearHistory() = nativeClearHistory()
     fun cancel() = nativeCancel()

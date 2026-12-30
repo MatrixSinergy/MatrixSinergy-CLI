@@ -23,12 +23,16 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
@@ -57,6 +61,8 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -69,7 +75,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -78,8 +83,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.matrixsinergy.app.engine.EngineSettings
 import com.matrixsinergy.app.engine.EngineState
 import com.matrixsinergy.app.engine.PerfPreset
+import com.matrixsinergy.app.storage.LocalAssetPack
 import com.matrixsinergy.app.ui.theme.MatrixAccent
 import com.matrixsinergy.app.ui.theme.MatrixAccentStrong
 import com.matrixsinergy.app.ui.theme.MatrixAmber
@@ -97,10 +104,12 @@ import com.matrixsinergy.app.ui.theme.MatrixUserBubble
 fun ChatScreen(
     vm: ChatViewModel,
     onPickModel: () -> Unit,
+    onPickGgufToPack: () -> Unit,
 ) {
     val state by vm.uiState.collectAsState()
     var input by remember { mutableStateOf("") }
     var showSettings by remember { mutableStateOf(false) }
+    var showAssets by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
     val lastMsgLen = state.messages.lastOrNull()?.let { it.content.length + it.thinking.length } ?: 0
@@ -117,6 +126,10 @@ fun ChatScreen(
                 state = state,
                 onPickModel = onPickModel,
                 onNewChat = { vm.newChat() },
+                onOpenAssets = {
+                    vm.refreshLocalData()
+                    showAssets = true
+                },
                 onOpenSettings = { showSettings = true }
             )
         },
@@ -134,16 +147,31 @@ fun ChatScreen(
             )
         }
     ) { padding ->
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding),
-            contentAlignment = Alignment.TopCenter
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
+            // Barra seria y determinada de progreso (0% -> 100%) al cargar modelo o crear .pak
+            if (state.isLoadingModel || state.isPackingAsset) {
+                ProgressBannerCard(
+                    title = if (state.isLoadingModel) "Cargando modelo" else "Creando Asset Pack (.pak 4KB)",
+                    stage = if (state.isLoadingModel) state.loadStage else state.packStage,
+                    progress = if (state.isLoadingModel) state.loadProgress else state.packProgress,
+                    canCancel = state.isLoadingModel,
+                    onCancel = { vm.cancelLoadOrGeneration() }
+                )
+            }
+
             if (state.messages.isEmpty()) {
                 WelcomeHero(
                     state = state,
                     onPickModel = onPickModel,
+                    onOpenAssets = {
+                        vm.refreshLocalData()
+                        showAssets = true
+                    },
                     onSelectPreset = { vm.selectPreset(it) },
                 )
             } else {
@@ -173,7 +201,7 @@ fun ChatScreen(
             EngineSettingsSheet(
                 state = state,
                 onSelectPreset = { vm.selectPreset(it) },
-                onTempChange = { vm.setTemperature(it) },
+                onUpdateSettings = { vm.updateSettings(it) },
                 onPickModel = {
                     showSettings = false
                     onPickModel()
@@ -189,6 +217,89 @@ fun ChatScreen(
             )
         }
     }
+
+    if (showAssets) {
+        ModalBottomSheet(
+            onDismissRequest = { showAssets = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = MatrixSurface,
+            contentColor = MatrixText,
+        ) {
+            AssetPacksAndChatsSheet(
+                state = state,
+                onCreatePack = {
+                    showAssets = false
+                    onPickGgufToPack()
+                },
+                onMountPack = { pack ->
+                    showAssets = false
+                    vm.loadModelFromFile(pack.file)
+                },
+                onDeletePack = { vm.deleteAssetPack(it) }
+            )
+        }
+    }
+}
+
+@Composable
+private fun ProgressBannerCard(
+    title: String,
+    stage: String,
+    progress: Float,
+    canCancel: Boolean,
+    onCancel: () -> Unit,
+) {
+    val pct = (progress.coerceIn(0f, 1f) * 100f).toInt()
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .widthIn(max = 840.dp)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        colors = CardDefaults.cardColors(containerColor = MatrixCard),
+        border = BorderStroke(1.dp, MatrixAccent),
+        shape = RoundedCornerShape(14.dp)
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "$title · $pct%",
+                        color = MatrixAccent,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = stage.ifBlank { "Procesando..." },
+                        color = MatrixMuted,
+                        fontSize = 11.sp
+                    )
+                }
+                if (canCancel) {
+                    OutlinedButton(
+                        onClick = onCancel,
+                        border = BorderStroke(1.dp, MatrixError),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                    ) {
+                        Text("Cancelar", color = MatrixError, fontSize = 11.sp)
+                    }
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            LinearProgressIndicator(
+                progress = { progress.coerceIn(0f, 1f) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(4.dp)),
+                color = MatrixAccent,
+                trackColor = MatrixBorder,
+            )
+        }
+    }
 }
 
 @Composable
@@ -196,6 +307,7 @@ private fun TopHeaderBar(
     state: ChatUiState,
     onPickModel: () -> Unit,
     onNewChat: () -> Unit,
+    onOpenAssets: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     val dotColor = when (state.engineState) {
@@ -204,11 +316,7 @@ private fun TopHeaderBar(
         EngineState.COLD_UNLOADED -> MatrixMuted
     }
 
-    Surface(
-        color = MatrixSurface,
-        tonalElevation = 0.dp,
-        shadowElevation = 2.dp
-    ) {
+    Surface(color = MatrixSurface, shadowElevation = 2.dp) {
         Column(modifier = Modifier.statusBarsPadding()) {
             Row(
                 modifier = Modifier
@@ -228,28 +336,20 @@ private fun TopHeaderBar(
                             .background(MatrixUserBubble),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text(
-                            text = "M",
-                            color = MatrixAccent,
-                            fontWeight = FontWeight.ExtraBold,
-                            fontSize = 18.sp
-                        )
+                        Text("M", color = MatrixAccent, fontWeight = FontWeight.ExtraBold, fontSize = 18.sp)
                     }
                     Spacer(Modifier.width(10.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = "MatrixSinergy",
-                                color = MatrixText,
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 16.sp
-                            )
+                            Text("MatrixSinergy", color = MatrixText, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
                             Spacer(Modifier.width(6.dp))
-                            Box(
-                                modifier = Modifier
-                                    .size(8.dp)
-                                    .clip(CircleShape)
-                                    .background(dotColor)
+                            Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(dotColor))
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = if (state.settings.enableThinking) "Think ON" else "Directo",
+                                color = if (state.settings.enableThinking) MatrixAccent else MatrixMuted,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Medium
                             )
                         }
                         Surface(
@@ -259,52 +359,33 @@ private fun TopHeaderBar(
                             border = BorderStroke(1.dp, MatrixBorder),
                             modifier = Modifier.padding(top = 3.dp)
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = state.activeModel?.displayName ?: "Montar .gguf / .pak",
-                                    color = if (state.activeModel != null) MatrixAccent else MatrixMuted,
-                                    fontSize = 11.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.widthIn(max = 190.dp)
-                                )
-                                if (state.activeModel != null) {
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(
-                                        text = if (state.activeModel.usedGpu) "GPU" else "CPU",
-                                        color = if (state.activeModel.usedGpu) MatrixAmber else MatrixMuted,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                            }
+                            Text(
+                                text = state.activeModel?.displayName ?: "Montar .gguf / .pak",
+                                color = if (state.activeModel != null) MatrixAccent else MatrixMuted,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp).widthIn(max = 190.dp)
+                            )
                         }
                     }
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onOpenAssets) {
+                        Icon(Icons.Rounded.Archive, contentDescription = "Asset Packs y Chats", tint = MatrixMuted)
+                    }
                     if (state.messages.isNotEmpty()) {
                         IconButton(onClick = onNewChat) {
                             Icon(Icons.Rounded.Add, contentDescription = "Nuevo chat", tint = MatrixMuted)
                         }
                     }
                     IconButton(onClick = onOpenSettings) {
-                        Icon(Icons.Rounded.Tune, contentDescription = "Motor y Hardware", tint = MatrixAccent)
+                        Icon(Icons.Rounded.Tune, contentDescription = "Motor y Controles", tint = MatrixAccent)
                     }
                 }
             }
-            if (state.isLoadingModel) {
-                LinearProgressIndicator(
-                    modifier = Modifier.fillMaxWidth().height(2.dp),
-                    color = MatrixAccent,
-                    trackColor = MatrixBorder
-                )
-            } else {
-                HorizontalDivider(color = MatrixBorder.copy(alpha = 0.5f))
-            }
+            HorizontalDivider(color = MatrixBorder.copy(alpha = 0.5f))
         }
     }
 }
@@ -313,47 +394,35 @@ private fun TopHeaderBar(
 private fun WelcomeHero(
     state: ChatUiState,
     onPickModel: () -> Unit,
+    onOpenAssets: () -> Unit,
     onSelectPreset: (PerfPreset) -> Unit,
 ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
             .widthIn(max = 560.dp)
+            .verticalScroll(rememberScrollState())
             .padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
         Box(
-            modifier = Modifier
-                .size(68.dp)
-                .clip(RoundedCornerShape(20.dp))
-                .background(MatrixUserBubble),
+            modifier = Modifier.size(64.dp).clip(RoundedCornerShape(18.dp)).background(MatrixUserBubble),
             contentAlignment = Alignment.Center
         ) {
-            Icon(
-                imageVector = Icons.Rounded.AutoAwesome,
-                contentDescription = null,
-                tint = MatrixAccent,
-                modifier = Modifier.size(34.dp)
-            )
+            Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = MatrixAccent, modifier = Modifier.size(32.dp))
         }
-        Spacer(Modifier.height(16.dp))
-        Text(
-            text = "Motor IA Universal Zero-Copy",
-            color = MatrixText,
-            fontSize = 22.sp,
-            fontWeight = FontWeight.Bold
-        )
+        Spacer(Modifier.height(14.dp))
+        Text("Motor IA Universal Zero-Copy", color = MatrixText, fontSize = 21.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(6.dp))
         Text(
-            text = "Monta cualquier .gguf o Asset Pack .pak sin copiar archivos a disco. Despacho automático GPU Vulkan + CPU ARM64.",
+            text = "Compatible con cualquier .gguf o .pak y todas sus cuantizaciones (Q2–Q8, K/I-quants, F16). Despacho CPU ARM64 automático + Repack L1/L2.",
             color = MatrixMuted,
             fontSize = 13.sp,
             lineHeight = 19.sp
         )
 
-        Spacer(Modifier.height(18.dp))
-
+        Spacer(Modifier.height(16.dp))
         Card(
             modifier = Modifier.fillMaxWidth(),
             colors = CardDefaults.cardColors(containerColor = MatrixCard),
@@ -362,29 +431,13 @@ private fun WelcomeHero(
         ) {
             Column(modifier = Modifier.padding(14.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Rounded.Memory,
-                        contentDescription = null,
-                        tint = MatrixAccent,
-                        modifier = Modifier.size(16.dp)
-                    )
+                    Icon(Icons.Rounded.Memory, contentDescription = null, tint = MatrixAccent, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = "Hardware detectado",
-                        color = MatrixText,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
+                    Text("Hardware y estado", color = MatrixText, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 }
                 Spacer(Modifier.height(6.dp))
-                Text(
-                    text = state.topology,
-                    color = MatrixMuted,
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
-                    lineHeight = 16.sp
-                )
-                Spacer(Modifier.height(8.dp))
+                Text(state.topology, color = MatrixMuted, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                Spacer(Modifier.height(6.dp))
                 Text(
                     text = state.statusBanner,
                     color = if (state.activeModel != null) MatrixAccent else MatrixMuted,
@@ -394,15 +447,11 @@ private fun WelcomeHero(
             }
         }
 
-        Spacer(Modifier.height(16.dp))
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
+        Spacer(Modifier.height(14.dp))
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             PerfPreset.entries.forEach { preset ->
                 FilterChip(
-                    selected = state.preset == preset,
+                    selected = state.settings.preset == preset,
                     onClick = { onSelectPreset(preset) },
                     label = { Text(preset.title, fontSize = 12.sp) },
                     modifier = Modifier.weight(1f),
@@ -414,7 +463,7 @@ private fun WelcomeHero(
                     ),
                     border = FilterChipDefaults.filterChipBorder(
                         enabled = true,
-                        selected = state.preset == preset,
+                        selected = state.settings.preset == preset,
                         borderColor = MatrixBorder,
                         selectedBorderColor = MatrixAccent,
                     )
@@ -422,32 +471,37 @@ private fun WelcomeHero(
             }
         }
 
-        Spacer(Modifier.height(18.dp))
-
+        Spacer(Modifier.height(16.dp))
         Button(
             onClick = onPickModel,
-            enabled = !state.isLoadingModel,
-            modifier = Modifier.fillMaxWidth().height(50.dp),
+            enabled = !state.isLoadingModel && !state.isPackingAsset,
+            modifier = Modifier.fillMaxWidth().height(48.dp),
             shape = RoundedCornerShape(14.dp),
             colors = ButtonDefaults.buttonColors(containerColor = MatrixAccentStrong)
         ) {
-            if (state.isLoadingModel) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(20.dp),
-                    strokeWidth = 2.dp,
-                    color = MatrixBg
-                )
-                Spacer(Modifier.width(10.dp))
-                Text("Montando modelo...", color = MatrixBg, fontWeight = FontWeight.Bold)
-            } else {
-                Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = MatrixBg)
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = if (state.activeModel != null) "Cambiar modelo (.gguf / .pak)" else "Montar modelo (.gguf / .pak)",
-                    color = MatrixBg,
-                    fontWeight = FontWeight.Bold
-                )
-            }
+            Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = MatrixBg)
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = if (state.activeModel != null) "Cambiar modelo (.gguf / .pak)" else "Montar modelo (.gguf / .pak)",
+                color = MatrixBg,
+                fontWeight = FontWeight.Bold
+            )
+        }
+
+        Spacer(Modifier.height(10.dp))
+        OutlinedButton(
+            onClick = onOpenAssets,
+            modifier = Modifier.fillMaxWidth().height(44.dp),
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, MatrixBorder)
+        ) {
+            Icon(Icons.Rounded.Archive, contentDescription = null, tint = MatrixAccent, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = "Asset Packs (${state.assetPacks.size}) · Chats (${state.savedChats.size})",
+                color = MatrixText,
+                fontSize = 13.sp
+            )
         }
     }
 }
@@ -458,10 +512,7 @@ private fun MessageItem(msg: ChatMessage) {
     var expandThink by remember { mutableStateOf(true) }
 
     if (msg.isUser) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.End
-        ) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
             Surface(
                 color = MatrixUserBubble,
                 shape = RoundedCornerShape(topStart = 16.dp, topEnd = 4.dp, bottomStart = 16.dp, bottomEnd = 16.dp),
@@ -492,19 +543,10 @@ private fun MessageItem(msg: ChatMessage) {
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = "MatrixSinergy",
-                        color = MatrixAccent,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
+                    Text("MatrixSinergy", color = MatrixAccent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     if (msg.isStreaming) {
                         Spacer(Modifier.width(8.dp))
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(12.dp),
-                            strokeWidth = 1.6.dp,
-                            color = MatrixAccent
-                        )
+                        CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.6.dp, color = MatrixAccent)
                     }
                 }
                 if (msg.content.isNotEmpty() && !msg.isStreaming) {
@@ -512,24 +554,14 @@ private fun MessageItem(msg: ChatMessage) {
                         onClick = { clipboard.setText(AnnotatedString(msg.content)) },
                         modifier = Modifier.size(28.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.ContentCopy,
-                            contentDescription = "Copiar",
-                            tint = MatrixMuted,
-                            modifier = Modifier.size(15.dp)
-                        )
+                        Icon(Icons.Rounded.ContentCopy, contentDescription = "Copiar", tint = MatrixMuted, modifier = Modifier.size(15.dp))
                     }
                 }
             }
 
             if (msg.isStreaming && msg.thinking.isEmpty() && msg.content.isEmpty()) {
                 Spacer(Modifier.height(8.dp))
-                Text(
-                    text = "Evaluando contexto...",
-                    color = MatrixMuted,
-                    fontSize = 12.sp,
-                    fontStyle = FontStyle.Italic
-                )
+                Text("Evaluando contexto...", color = MatrixMuted, fontSize = 12.sp, fontStyle = FontStyle.Italic)
                 Spacer(Modifier.height(6.dp))
                 LinearProgressIndicator(
                     modifier = Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp)),
@@ -544,9 +576,7 @@ private fun MessageItem(msg: ChatMessage) {
                     color = MatrixBg,
                     shape = RoundedCornerShape(10.dp),
                     border = BorderStroke(1.dp, MatrixBorder),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { expandThink = !expandThink }
+                    modifier = Modifier.fillMaxWidth().clickable { expandThink = !expandThink }
                 ) {
                     Column(modifier = Modifier.padding(10.dp)) {
                         Row(
@@ -584,22 +614,12 @@ private fun MessageItem(msg: ChatMessage) {
 
             if (msg.content.isNotEmpty()) {
                 Spacer(Modifier.height(8.dp))
-                Text(
-                    text = msg.content,
-                    color = MatrixText,
-                    fontSize = 15.sp,
-                    lineHeight = 22.sp
-                )
+                Text(text = msg.content, color = MatrixText, fontSize = 15.sp, lineHeight = 22.sp)
             }
 
             if (msg.stats.isNotEmpty()) {
                 Spacer(Modifier.height(10.dp))
-                Text(
-                    text = msg.stats,
-                    color = MatrixMuted,
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace
-                )
+                Text(text = msg.stats, color = MatrixMuted, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
             }
         }
     }
@@ -614,11 +634,7 @@ private fun InputDock(
     onSend: () -> Unit,
     onStop: () -> Unit,
 ) {
-    Surface(
-        color = MatrixSurface,
-        tonalElevation = 0.dp,
-        shadowElevation = 6.dp
-    ) {
+    Surface(color = MatrixSurface, shadowElevation = 6.dp) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -677,99 +693,112 @@ private fun InputDock(
 private fun EngineSettingsSheet(
     state: ChatUiState,
     onSelectPreset: (PerfPreset) -> Unit,
-    onTempChange: (Float) -> Unit,
+    onUpdateSettings: ((EngineSettings) -> EngineSettings) -> Unit,
     onPickModel: () -> Unit,
     onIdleSleep: () -> Unit,
     onColdSleep: () -> Unit,
 ) {
+    val s = state.settings
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp, vertical = 8.dp)
             .navigationBarsPadding()
     ) {
-        Text("Motor y Hardware", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = MatrixText)
-        Spacer(Modifier.height(8.dp))
+        Text("Motor y Controles Avanzados", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = MatrixText)
+        Spacer(Modifier.height(10.dp))
 
-        Card(
-            colors = CardDefaults.cardColors(containerColor = MatrixCard),
-            border = BorderStroke(1.dp, MatrixBorder),
-            shape = RoundedCornerShape(12.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.padding(12.dp)) {
-                Text(
-                    text = if (state.hasGpu) "GPU Vulkan + CPU Universal activos" else "CPU ARM64 Universal activo",
-                    color = MatrixAccent,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    text = state.topology,
-                    color = MatrixMuted,
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace
-                )
-            }
-        }
-
-        Spacer(Modifier.height(14.dp))
-        Text("Perfil de rendimiento (se aplica al montar)", fontSize = 13.sp, color = MatrixMuted)
-        Spacer(Modifier.height(8.dp))
-
-        PerfPreset.entries.forEach { p ->
-            val sel = state.preset == p
-            Surface(
-                onClick = { onSelectPreset(p) },
-                color = if (sel) MatrixUserBubble else MatrixCard,
-                border = BorderStroke(1.dp, if (sel) MatrixAccent else MatrixBorder),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp)
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column {
-                        Text(p.title, color = if (sel) MatrixAccent else MatrixText, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                        Text(p.subtitle, color = MatrixMuted, fontSize = 11.sp)
-                    }
-                    if (sel) {
-                        Text("Activo", color = MatrixAccent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                    }
-                }
-            }
-        }
-
-        Spacer(Modifier.height(14.dp))
-        Text(
-            text = "Temperatura: %.2f".format(state.temperature),
-            color = MatrixText,
-            fontSize = 13.sp
+        // Switch Thinking ON/OFF (en vivo)
+        SettingSwitchRow(
+            title = "Razonamiento (Thinking)",
+            subtitle = "Activa/oculta bloque <think> en vivo",
+            checked = s.enableThinking,
+            onCheckedChange = { on -> onUpdateSettings { it.copy(enableThinking = on) } }
         )
-        Slider(
-            value = state.temperature,
-            onValueChange = onTempChange,
-            valueRange = 0.0f..1.0f,
-            colors = SliderDefaults.colors(
-                thumbColor = MatrixAccent,
-                activeTrackColor = MatrixAccentStrong,
-                inactiveTrackColor = MatrixBorder,
+
+        // Switch Repack L1/L2 (estilo texture-tiling de motores de videojuegos)
+        SettingSwitchRow(
+            title = "Repack L1/L2 NEON (Velocidad)",
+            subtitle = "Reordena bloques cuantizados (+1.5x–2.5x vel. al montar)",
+            checked = s.repackWeights,
+            onCheckedChange = { on -> onUpdateSettings { it.copy(repackWeights = on) } }
+        )
+
+        Spacer(Modifier.height(8.dp))
+        Text("Contexto (al montar)", color = MatrixMuted, fontSize = 12.sp)
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf(2048, 4096, 8192).forEach { ctx ->
+                FilterChip(
+                    selected = s.nCtx == ctx,
+                    onClick = { onUpdateSettings { it.copy(nCtx = ctx) } },
+                    label = { Text("${ctx / 1024}K", fontSize = 12.sp) },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        Spacer(Modifier.height(6.dp))
+        Text("KV-Cache (memoria vs precisión)", color = MatrixMuted, fontSize = 12.sp)
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("q4_0", "q8_0", "f16").forEach { kv ->
+                FilterChip(
+                    selected = s.kvType == kv,
+                    onClick = { onUpdateSettings { it.copy(kvType = kv) } },
+                    label = { Text(kv.uppercase(), fontSize = 12.sp) },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        Spacer(Modifier.height(6.dp))
+        Text("Hilos CPU generación (0 = Auto big.LITTLE)", color = MatrixMuted, fontSize = 12.sp)
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf(0, 2, 4, 6).forEach { th ->
+                FilterChip(
+                    selected = s.threadsOverride == th,
+                    onClick = { onUpdateSettings { it.copy(threadsOverride = th) } },
+                    label = { Text(if (th == 0) "Auto" else "$th", fontSize = 12.sp) },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+        SliderRow("Temperatura", "%.2f".format(s.temperature), s.temperature, 0.0f..1.2f) { v ->
+            onUpdateSettings { it.copy(temperature = v) }
+        }
+        SliderRow("Top-P", "%.2f".format(s.topP), s.topP, 0.1f..1.0f) { v ->
+            onUpdateSettings { it.copy(topP = v) }
+        }
+        SliderRow("Top-K", "${s.topK}", s.topK.toFloat(), 1f..100f) { v ->
+            onUpdateSettings { it.copy(topK = v.toInt()) }
+        }
+        SliderRow("Repeat Penalty", "%.2f".format(s.repeatPenalty), s.repeatPenalty, 1.0f..1.4f) { v ->
+            onUpdateSettings { it.copy(repeatPenalty = v) }
+        }
+        SliderRow("Max Tokens", "${s.maxTokens}", s.maxTokens.toFloat(), 128f..2048f) { v ->
+            onUpdateSettings { it.copy(maxTokens = (v.toInt() / 64) * 64) }
+        }
+
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(
+            value = s.systemPrompt,
+            onValueChange = { txt -> onUpdateSettings { it.copy(systemPrompt = txt) } },
+            label = { Text("System Prompt", color = MatrixMuted) },
+            modifier = Modifier.fillMaxWidth(),
+            maxLines = 3,
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = MatrixAccent,
+                unfocusedBorderColor = MatrixBorder,
+                focusedTextColor = MatrixText,
+                unfocusedTextColor = MatrixText,
             )
         )
 
-        Spacer(Modifier.height(10.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            OutlinedButton(
-                onClick = onPickModel,
-                modifier = Modifier.weight(1f),
-                border = BorderStroke(1.dp, MatrixAccent)
-            ) {
+        Spacer(Modifier.height(14.dp))
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = onPickModel, modifier = Modifier.weight(1f), border = BorderStroke(1.dp, MatrixAccent)) {
                 Text("Montar", color = MatrixAccent)
             }
             OutlinedButton(
@@ -791,6 +820,160 @@ private fun EngineSettingsSheet(
                 Text("Frío", color = MatrixError)
             }
         }
+        Spacer(Modifier.height(18.dp))
+    }
+}
+
+@Composable
+private fun AssetPacksAndChatsSheet(
+    state: ChatUiState,
+    onCreatePack: () -> Unit,
+    onMountPack: (LocalAssetPack) -> Unit,
+    onDeletePack: (LocalAssetPack) -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 8.dp)
+            .navigationBarsPadding()
+    ) {
+        Text("Asset Packs (.pak 4KB en Android/data)", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = MatrixText)
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = state.assetPackDirPath.ifBlank { "Android/data/com.matrixsinergy.app/files/assetpacks/" },
+            color = MatrixMuted,
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace
+        )
+        Spacer(Modifier.height(10.dp))
+
+        Button(
+            onClick = onCreatePack,
+            enabled = !state.isPackingAsset && !state.isLoadingModel,
+            modifier = Modifier.fillMaxWidth(),
+            colors = ButtonDefaults.buttonColors(containerColor = MatrixAccentStrong),
+            shape = RoundedCornerShape(12.dp)
+        ) {
+            Icon(Icons.Rounded.Archive, contentDescription = null, tint = MatrixBg)
+            Spacer(Modifier.width(8.dp))
+            Text("Empaquetar .gguf → .pak (4KB)", color = MatrixBg, fontWeight = FontWeight.Bold)
+        }
+
+        Spacer(Modifier.height(10.dp))
+        if (state.assetPacks.isEmpty()) {
+            Text(
+                text = "Aún no has creado Asset Packs locales. Al pulsar el botón de arriba se guardarán en la carpeta Android/data de la app.",
+                color = MatrixMuted,
+                fontSize = 12.sp
+            )
+        } else {
+            state.assetPacks.forEach { pack ->
+                Surface(
+                    onClick = { onMountPack(pack) },
+                    color = MatrixCard,
+                    border = BorderStroke(1.dp, MatrixBorder),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(pack.name + ".pak", color = MatrixAccent, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                            Text("${pack.sizeBytes / (1024 * 1024)} MB · Toca para montar", color = MatrixMuted, fontSize = 11.sp)
+                        }
+                        IconButton(onClick = { onDeletePack(pack) }) {
+                            Icon(Icons.Rounded.Delete, contentDescription = "Borrar", tint = MatrixError, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+            }
+        }
+
         Spacer(Modifier.height(16.dp))
+        HorizontalDivider(color = MatrixBorder)
+        Spacer(Modifier.height(12.dp))
+
+        Text("Chats guardados por modelo (${state.savedChats.size})", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = MatrixText)
+        Spacer(Modifier.height(6.dp))
+        if (state.savedChats.isEmpty()) {
+            Text("Cada modelo guarda automáticamente su propio historial al chatear.", color = MatrixMuted, fontSize = 12.sp)
+        } else {
+            state.savedChats.forEach { c ->
+                Surface(
+                    color = MatrixCard,
+                    border = BorderStroke(1.dp, MatrixBorder),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(c.modelName, color = MatrixText, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                        Text("${c.messageCount} msgs", color = MatrixAccent, fontSize = 11.sp)
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+    }
+}
+
+@Composable
+private fun SettingSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(title, color = MatrixText, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+            Text(subtitle, color = MatrixMuted, fontSize = 11.sp)
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = MatrixBg,
+                checkedTrackColor = MatrixAccent,
+                uncheckedThumbColor = MatrixMuted,
+                uncheckedTrackColor = MatrixCard,
+            )
+        )
+    }
+}
+
+@Composable
+private fun SliderRow(
+    label: String,
+    valueText: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    onChange: (Float) -> Unit,
+) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(label, color = MatrixText, fontSize = 12.sp)
+            Text(valueText, color = MatrixAccent, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+        }
+        Slider(
+            value = value.coerceIn(range.start, range.endInclusive),
+            onValueChange = onChange,
+            valueRange = range,
+            colors = SliderDefaults.colors(
+                thumbColor = MatrixAccent,
+                activeTrackColor = MatrixAccentStrong,
+                inactiveTrackColor = MatrixBorder,
+            )
+        )
     }
 }

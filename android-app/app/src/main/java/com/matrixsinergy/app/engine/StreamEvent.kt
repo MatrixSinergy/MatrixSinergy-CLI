@@ -11,7 +11,6 @@ sealed class StreamEvent {
         val generatedTokens: Int,
         val tokensPerSec: Double,
         val cancelled: Boolean,
-        val usedGpu: Boolean,
     ) : StreamEvent()
     data class Error(val message: String) : StreamEvent()
 }
@@ -34,13 +33,30 @@ enum class PerfPreset(
     val nCtx: Int,
     val nBatch: Int,
     val nUbatch: Int,
-    val useVulkan: Boolean,
-    val gpuLayers: Int,
+    val repackWeights: Boolean,
+    val kvType: String,
 ) {
-    ECO("Eco", "4-6 GB RAM · Solo CPU · 2K ctx", 2048, 256, 64, false, 0),
-    BALANCED("Balanceado", "Auto GPU/CPU · 4K ctx", 4096, 512, 128, true, 99),
-    TURBO("Turbo 8K", "GPU Vulkan + 8K ctx", 8192, 512, 128, true, 99),
+    ECO("Eco", "4 GB RAM · 2K ctx · Zero-copy puro", 2048, 256, 64, false, "q4_0"),
+    BALANCED("Balanceado", "4K ctx · Repack L1/L2 NEON", 4096, 512, 128, true, "q4_0"),
+    PRO("Pro 8K", "8K ctx · Repack L1/L2 NEON", 8192, 512, 128, true, "q4_0"),
 }
+
+data class EngineSettings(
+    val preset: PerfPreset = PerfPreset.BALANCED,
+    val nCtx: Int = 4096,
+    val nBatch: Int = 512,
+    val nUbatch: Int = 128,
+    val threadsOverride: Int = 0, // 0 = auto big.LITTLE
+    val repackWeights: Boolean = true,
+    val enableThinking: Boolean = true,
+    val kvType: String = "q4_0",
+    val temperature: Float = 0.25f,
+    val topP: Float = 0.90f,
+    val topK: Int = 40,
+    val repeatPenalty: Float = 1.10f,
+    val maxTokens: Int = 1024,
+    val systemPrompt: String = "Eres MatrixSinergy, un asistente claro, preciso y conciso en espanol.",
+)
 
 data class ModelDescriptor(
     val uriString: String,
@@ -48,6 +64,8 @@ data class ModelDescriptor(
     val entryName: String,
     val sizeBytes: Long,
     val tensorCount: Long,
+    val ggufVersion: Int = 3,
+    val isPak: Boolean = false,
     val nCtx: Int = 4096,
-    val usedGpu: Boolean = false,
+    val repackWeights: Boolean = true,
 )

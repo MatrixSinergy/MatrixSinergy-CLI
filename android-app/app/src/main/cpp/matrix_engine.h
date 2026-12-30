@@ -32,11 +32,16 @@ struct EngineConfig {
     int32_t n_batch = 512;
     int32_t n_ubatch = 128;
     int32_t max_tokens = 1024;
-    int32_t gpu_layers = 99; // 0 = solo CPU, >0 = offload Vulkan GPU si disponible
-    float temperature = 0.2f;
+    int32_t threads_override = 0; // 0 = auto big.LITTLE
+    int32_t top_k = 40;
+    float top_p = 0.90f;
+    float repeat_penalty = 1.10f;
+    float temperature = 0.25f;
     bool flash_attn = true;
-    bool use_vulkan = true;
-    std::string kv_type = "q4_0";
+    bool repack_weights = true;   // Tecnica tipo texture-tiling: repack L1/L2 NEON (+1.5-2.5x velocidad)
+    bool enable_thinking = true;  // Permite razonamiento <think> o lo suprime (/no_think)
+    std::string kv_type = "q4_0"; // q4_0, q8_0, f16
+    std::string system_prompt = "Eres MatrixSinergy, un asistente claro, preciso y conciso en espanol.";
 };
 
 struct GenerationMetrics {
@@ -47,7 +52,6 @@ struct GenerationMetrics {
     int32_t generated_tokens = 0;
     double tokens_per_sec = 0.0;
     bool cancelled = false;
-    bool used_gpu = false;
 };
 
 struct StreamCallbacks {
@@ -57,17 +61,36 @@ struct StreamCallbacks {
     std::function<void(const std::string&)> on_error;
 };
 
+using LoadProgressCallback = std::function<void(float progress, const std::string& stage)>;
+
 class MatrixEngine {
 public:
     MatrixEngine();
     ~MatrixEngine();
 
-    // Inicializa backends dinamicos (libggml-vulkan.so + variante CPU optima) desde nativeLibraryDir
+    // Carga SOLO los backends dinamicos CPU ARM64 (armv8.0 -> armv9.2) desde nativeLibraryDir.
+    // Evita cargar libggml-vulkan.so que crashea en drivers Mali (TB350FU/TB321FU).
     void initBackends(const std::string& backend_dir);
 
-    bool loadFromFd(int fd, bool take_ownership, const EngineConfig& cfg, std::string* out_err = nullptr);
+    bool loadFromFd(
+        int fd,
+        bool take_ownership,
+        const EngineConfig& cfg,
+        const LoadProgressCallback& on_progress = nullptr,
+        std::string* out_err = nullptr);
+
+    void updateRuntimeConfig(
+        float temperature,
+        float top_p,
+        int32_t top_k,
+        float repeat_penalty,
+        int32_t max_tokens,
+        bool enable_thinking,
+        const std::string& system_prompt);
+
     bool generateStream(const std::string& prompt, const StreamCallbacks& cb);
     void clearHistory();
+    void setHistory(const std::vector<std::pair<std::string, std::string>>& hist);
     void cancelGeneration();
     void sleepIdle();   // Nivel 1: libera llama_context (KV/buffers), mantiene mmap del modelo
     void unloadCold();  // Nivel 2: libera llama_model y cierra fd (~20 MB totales)
@@ -76,8 +99,6 @@ public:
     const CpuTopologyInfo& topology() const { return topology_; }
     const ModelProbeResult& modelInfo() const { return probe_; }
     const EngineConfig& config() const { return config_; }
-    bool hasGpuBackend() const { return has_gpu_backend_; }
-    bool isUsingGpu() const { return active_gpu_layers_ > 0; }
     std::string acceleratorsSummary() const { return accelerators_summary_; }
 
 private:
@@ -93,7 +114,7 @@ private:
     ggml_threadpool* threadpool_gen_ = nullptr;
     ggml_threadpool* threadpool_batch_ = nullptr;
     void (*threadpool_free_fn_)(ggml_threadpool*) = nullptr;
-    std::vector<int32_t> kv_tokens_; // tokens ya evaluados en el KV-cache para reuso multi-turno
+    std::vector<int32_t> kv_tokens_;
 #else
     MappedModel mapped_;
 #endif
@@ -102,8 +123,6 @@ private:
     ModelProbeResult probe_{};
     std::vector<std::pair<std::string, std::string>> history_;
     bool backends_loaded_ = false;
-    bool has_gpu_backend_ = false;
-    int32_t active_gpu_layers_ = 0;
     std::string accelerators_summary_;
     std::atomic<EngineState> state_{EngineState::ColdUnloaded};
     std::atomic<bool> cancel_flag_{false};

@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <dirent.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <vector>
 
@@ -32,6 +34,28 @@ bool g_llama_abort_cb(void* data) {
     return flag != nullptr && flag->load(std::memory_order_acquire);
 }
 
+struct LoadProgressBridge {
+    const LoadProgressCallback* cb = nullptr;
+    std::atomic<bool>* cancel_flag = nullptr;
+    float last_reported = -1.0f;
+};
+
+bool g_llama_progress_cb(float progress, void* user_data) {
+    auto* b = static_cast<LoadProgressBridge*>(user_data);
+    if (!b) return true;
+    if (b->cancel_flag && b->cancel_flag->load(std::memory_order_acquire)) {
+        return false; // Aborta la carga inmediatamente si el usuario cancelo
+    }
+    if (b->cb && *b->cb && (progress - b->last_reported >= 0.02f || progress >= 0.99f)) {
+        b->last_reported = progress;
+        const float scaled = 0.12f + std::clamp(progress, 0.0f, 1.0f) * 0.76f;
+        char msg[64];
+        std::snprintf(msg, sizeof(msg), "Mapeando tensores %d%%...", static_cast<int>(progress * 100.0f));
+        (*b->cb)(scaled, msg);
+    }
+    return true;
+}
+
 ggml_type parseKvType(const std::string& s) {
     if (s == "q8_0") return GGML_TYPE_Q8_0;
     if (s == "f16")  return GGML_TYPE_F16;
@@ -40,10 +64,17 @@ ggml_type parseKvType(const std::string& s) {
 
 std::string formatConversationPrompt(
         const llama_model* model,
+        const EngineConfig& cfg,
         const std::vector<std::pair<std::string, std::string>>& history) {
     const char* tmpl = llama_model_chat_template(model, nullptr);
+    std::string sys_text = cfg.system_prompt;
+    if (!cfg.enable_thinking) {
+        // Suprime razonamiento largo en modelos Qwen3/DeepSeek/etc. cuando Thinking=OFF
+        sys_text += " Responde directamente sin mostrar razonamiento interno ni etiquetas <think>. /no_think";
+    }
+
     if (!tmpl || !tmpl[0]) {
-        std::string plain;
+        std::string plain = "System: " + sys_text + "\n";
         for (const auto& [role, text] : history) {
             plain += role + ": " + text + "\n";
         }
@@ -53,7 +84,7 @@ std::string formatConversationPrompt(
 
     std::vector<llama_chat_message> msgs;
     msgs.reserve(history.size() + 1);
-    msgs.push_back({"system", "Eres MatrixSinergy, un asistente claro, preciso y conciso en espanol."});
+    msgs.push_back({"system", sys_text.c_str()});
     for (const auto& [role, text] : history) {
         msgs.push_back({role.c_str(), text.c_str()});
     }
@@ -98,15 +129,31 @@ void MatrixEngine::initBackends(const std::string& backend_dir) {
         }
     }, nullptr);
 #endif
+    // Cargar SOLO plugins libggml-cpu*.so (despacho dinamico ARMv8.0 -> ARMv9.2).
+    // Evita cargar libggml-vulkan.so que causa SIGSEGV en drivers Mali (TB350FU/TB321FU).
+    bool loaded_any = false;
     if (!backend_dir.empty()) {
-        MLOGI("Cargando backends ggml desde: %s", backend_dir.c_str());
-        ggml_backend_load_all_from_path(backend_dir.c_str());
-    } else {
+        if (DIR* d = ::opendir(backend_dir.c_str())) {
+            while (struct dirent* ent = ::readdir(d)) {
+                const std::string name = ent->d_name;
+                if (name.rfind("libggml-cpu", 0) == 0 &&
+                    name.size() > 3 && name.compare(name.size() - 3, 3, ".so") == 0) {
+                    const std::string full = backend_dir + "/" + name;
+                    if (ggml_backend_load(full.c_str()) != nullptr) {
+                        loaded_any = true;
+                        MLOGI("Backend CPU cargado: %s", name.c_str());
+                    }
+                }
+            }
+            ::closedir(d);
+        }
+    }
+    if (!loaded_any) {
         ggml_backend_load_all();
     }
     llama_backend_init();
     refreshAcceleratorsLocked();
-    MLOGI("Aceleradores detectados: %s", accelerators_summary_.c_str());
+    MLOGI("Aceleradores activos: %s", accelerators_summary_.c_str());
 #else
     (void)backend_dir;
 #endif
@@ -114,32 +161,19 @@ void MatrixEngine::initBackends(const std::string& backend_dir) {
 
 #ifdef MATRIX_WITH_LLAMA
 void MatrixEngine::refreshAcceleratorsLocked() {
-    has_gpu_backend_ = false;
-    std::string gpus;
     std::string cpus;
     const size_t n = ggml_backend_dev_count();
     for (size_t i = 0; i < n; ++i) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
         if (!dev) continue;
-        const auto type = ggml_backend_dev_type(dev);
-        const char* name = ggml_backend_dev_name(dev);
-        const char* desc = ggml_backend_dev_description(dev);
-        std::string item = std::string(name ? name : "dev") +
-                           (desc && desc[0] ? (" (" + std::string(desc) + ")") : "");
-        if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
-            has_gpu_backend_ = true;
-            if (!gpus.empty()) gpus += ", ";
-            gpus += item;
-        } else if (type == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            const char* desc = ggml_backend_dev_description(dev);
+            const char* name = ggml_backend_dev_name(dev);
             if (!cpus.empty()) cpus += ", ";
-            cpus += item;
+            cpus += (desc && desc[0]) ? desc : (name ? name : "CPU");
         }
     }
-    if (!gpus.empty()) {
-        accelerators_summary_ = "GPU: " + gpus + " | CPU: " + topology_.summary;
-    } else {
-        accelerators_summary_ = "CPU (" + (cpus.empty() ? "NEON" : cpus) + "): " + topology_.summary;
-    }
+    accelerators_summary_ = "CPU (" + (cpus.empty() ? "ARM64 NEON" : cpus) + ") | " + topology_.summary;
 }
 
 void MatrixEngine::freeContextLocked() {
@@ -167,7 +201,6 @@ void MatrixEngine::freeContextLocked() {
 void MatrixEngine::freeModelLocked() {
     freeContextLocked();
     history_.clear();
-    active_gpu_layers_ = 0;
     if (model_ != nullptr) {
         llama_model_free(model_);
         model_ = nullptr;
@@ -185,26 +218,42 @@ bool MatrixEngine::ensureContextLocked(std::string* out_err) {
         return false;
     }
 
-    llama_context_params cparams = llama_context_default_params();
-    cparams.n_ctx = static_cast<uint32_t>(config_.n_ctx);
-    cparams.n_batch = static_cast<uint32_t>(config_.n_batch);
-    cparams.n_ubatch = static_cast<uint32_t>(config_.n_ubatch);
-    cparams.n_seq_max = 1;
-    cparams.n_threads = topology_.recommended_gen_threads;
-    cparams.n_threads_batch = topology_.recommended_batch_threads;
-    cparams.flash_attn_type = config_.flash_attn
+    const int32_t gen_t = config_.threads_override > 0
+        ? std::min(config_.threads_override, topology_.total_cores)
+        : topology_.recommended_gen_threads;
+    const int32_t batch_t = std::max(gen_t, topology_.recommended_batch_threads);
+
+    auto initWith = [&](ggml_type kv_t, llama_flash_attn_type fa_t) -> llama_context* {
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx = static_cast<uint32_t>(config_.n_ctx);
+        cparams.n_batch = static_cast<uint32_t>(config_.n_batch);
+        cparams.n_ubatch = static_cast<uint32_t>(config_.n_ubatch);
+        cparams.n_seq_max = 1;
+        cparams.n_threads = gen_t;
+        cparams.n_threads_batch = batch_t;
+        cparams.flash_attn_type = fa_t;
+        cparams.type_k = kv_t;
+        cparams.type_v = kv_t;
+        cparams.abort_callback = g_llama_abort_cb;
+        cparams.abort_callback_data = &cancel_flag_;
+        cparams.no_perf = true;
+        cparams.offload_kqv = false;
+        return llama_init_from_model(model_, cparams);
+    };
+
+    const ggml_type req_kv = parseKvType(config_.kv_type);
+    const llama_flash_attn_type req_fa = config_.flash_attn
         ? LLAMA_FLASH_ATTN_TYPE_ENABLED
         : LLAMA_FLASH_ATTN_TYPE_DISABLED;
-    cparams.type_k = parseKvType(config_.kv_type);
-    cparams.type_v = parseKvType(config_.kv_type);
-    cparams.abort_callback = g_llama_abort_cb;
-    cparams.abort_callback_data = &cancel_flag_;
-    cparams.no_perf = true;
-    cparams.offload_kqv = (active_gpu_layers_ > 0);
 
-    ctx_ = llama_init_from_model(model_, cparams);
+    ctx_ = initWith(req_kv, req_fa);
+    // Fallback automatico para arquitecturas/cuantizaciones que no admiten KV q4_0 o flash_attn estricto
+    if (ctx_ == nullptr && (req_kv != GGML_TYPE_F16 || req_fa != LLAMA_FLASH_ATTN_TYPE_AUTO)) {
+        MLOGE("Contexto con KV %s fallo; reintentando con KV F16 + flash_attn AUTO...", config_.kv_type.c_str());
+        ctx_ = initWith(GGML_TYPE_F16, LLAMA_FLASH_ATTN_TYPE_AUTO);
+    }
     if (ctx_ == nullptr) {
-        if (out_err) *out_err = "llama_init_from_model fallo (RAM/ctx insuficiente)";
+        if (out_err) *out_err = "llama_init_from_model fallo (RAM insuficiente para este contexto)";
         return false;
     }
 
@@ -215,17 +264,17 @@ bool MatrixEngine::ensureContextLocked(std::string* out_err) {
         threadpool_free_fn_ = reinterpret_cast<void (*)(ggml_threadpool*)>(
             ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_free"));
         if (new_fn && threadpool_free_fn_) {
-            auto tp_gen = ggml_threadpool_params_default(topology_.recommended_gen_threads);
+            auto tp_gen = ggml_threadpool_params_default(gen_t);
             tp_gen.poll = 0;
             tp_gen.paused = true;
-            if (topology_.gen_cpu_mask != 0) {
+            if (config_.threads_override == 0 && topology_.gen_cpu_mask != 0) {
                 for (int i = 0; i < 64 && i < GGML_MAX_N_THREADS; ++i) {
                     tp_gen.cpumask[i] = ((topology_.gen_cpu_mask >> i) & 1ULL) != 0;
                 }
             }
-            auto tp_batch = ggml_threadpool_params_default(topology_.recommended_batch_threads);
+            auto tp_batch = ggml_threadpool_params_default(batch_t);
             tp_batch.poll = 0;
-            if (topology_.batch_cpu_mask != 0) {
+            if (config_.threads_override == 0 && topology_.batch_cpu_mask != 0) {
                 for (int i = 0; i < 64 && i < GGML_MAX_N_THREADS; ++i) {
                     tp_batch.cpumask[i] = ((topology_.batch_cpu_mask >> i) & 1ULL) != 0;
                 }
@@ -238,19 +287,26 @@ bool MatrixEngine::ensureContextLocked(std::string* out_err) {
         }
     }
     kv_tokens_.clear();
-    MLOGI("Contexto listo: ctx=%d ubatch=%d gpu_layers=%d %s",
-          config_.n_ctx, config_.n_ubatch, active_gpu_layers_, topology_.summary.c_str());
+    MLOGI("Contexto listo: ctx=%d ubatch=%d gen_t=%d batch_t=%d repack=%d",
+          config_.n_ctx, config_.n_ubatch, gen_t, batch_t, config_.repack_weights ? 1 : 0);
     return true;
 }
 #endif
 
-bool MatrixEngine::loadFromFd(int fd, bool take_ownership, const EngineConfig& cfg, std::string* out_err) {
+bool MatrixEngine::loadFromFd(
+        int fd,
+        bool take_ownership,
+        const EngineConfig& cfg,
+        const LoadProgressCallback& on_progress,
+        std::string* out_err) {
     if (!backends_loaded_) {
         initBackends("");
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
-    cancel_flag_.store(true, std::memory_order_release);
+    cancel_flag_.store(false, std::memory_order_release);
+
+    if (on_progress) on_progress(0.05f, "Inspeccionando cabecera GGUF / Asset Pack...");
 
 #ifdef MATRIX_WITH_LLAMA
     freeModelLocked();
@@ -263,11 +319,19 @@ bool MatrixEngine::loadFromFd(int fd, bool take_ownership, const EngineConfig& c
         return false;
     }
 
+    if (on_progress) on_progress(0.10f, "Preparando streaming zero-copy...");
+
     int use_fd = take_ownership ? fd : ::dup(fd);
     if (use_fd < 0) {
         if (out_err) *out_err = "No se pudo duplicar el descriptor de archivo";
         return false;
     }
+
+    // Tecnica de asset streaming: sugerir lectura secuencial inicial al kernel para acelerar la carga
+#if defined(POSIX_FADV_SEQUENTIAL)
+    ::posix_fadvise(use_fd, static_cast<off_t>(p.data_offset), static_cast<off_t>(p.data_size), POSIX_FADV_SEQUENTIAL);
+#endif
+
     FILE* fp = ::fdopen(use_fd, "rb");
     if (!fp) {
         ::close(use_fd);
@@ -275,30 +339,42 @@ bool MatrixEngine::loadFromFd(int fd, bool take_ownership, const EngineConfig& c
         return false;
     }
 
-    auto tryLoad = [&](int32_t gpu_layers) -> llama_model* {
+    // Forzar lista explicita de dispositivo CPU para que nunca toque un backend GPU no deseado
+    ggml_backend_dev_t cpu_only_devs[2] = {
+        ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU),
+        nullptr
+    };
+
+    LoadProgressBridge prog_bridge{&on_progress, &cancel_flag_, -1.0f};
+
+    auto tryLoad = [&](bool use_repack) -> llama_model* {
         if (::fseeko(fp, static_cast<off_t>(p.data_offset), SEEK_SET) != 0) {
             return nullptr;
         }
         llama_model_params mparams = llama_model_default_params();
-        mparams.n_gpu_layers = gpu_layers;
-        mparams.use_extra_bufts = false; // minima RAM privada (zero-copy mmap)
+        mparams.devices = cpu_only_devs[0] ? cpu_only_devs : nullptr;
+        mparams.n_gpu_layers = 0;
+        mparams.use_extra_bufts = use_repack; // true = repack L1/L2 NEON (mas rapido), false = minima RAM
+        mparams.progress_callback = g_llama_progress_cb;
+        mparams.progress_callback_user_data = &prog_bridge;
         return llama_model_load_from_file_ptr(fp, mparams);
     };
 
-    const bool want_gpu = cfg.use_vulkan && has_gpu_backend_ && cfg.gpu_layers > 0;
-    int32_t chosen_gpu = want_gpu ? cfg.gpu_layers : 0;
-    llama_model* m = tryLoad(chosen_gpu);
-
-    // Fallback automatico y seguro a CPU si Vulkan GPU falla o se queda sin VRAM
-    if (!m && chosen_gpu > 0) {
-        MLOGE("Carga con Vulkan GPU fallo; reintentando automaticamente en CPU...");
-        chosen_gpu = 0;
-        m = tryLoad(0);
+    llama_model* m = tryLoad(cfg.repack_weights);
+    if (!m && cfg.repack_weights && !cancel_flag_.load(std::memory_order_acquire)) {
+        MLOGE("Carga con repack L1/L2 fallo (RAM justa); reintentando en modo zero-copy puro...");
+        if (on_progress) on_progress(0.15f, "Reintentando en modo bajo consumo de RAM...");
+        prog_bridge.last_reported = -1.0f;
+        m = tryLoad(false);
     }
 
     if (!m) {
         std::fclose(fp);
-        if (out_err) *out_err = "llama_model_load_from_file_ptr fallo";
+        if (cancel_flag_.load(std::memory_order_acquire)) {
+            if (out_err) *out_err = "Carga cancelada por el usuario";
+        } else {
+            if (out_err) *out_err = "No se pudo cargar este GGUF (arquitectura no soportada o RAM insuficiente)";
+        }
         return false;
     }
 
@@ -306,25 +382,14 @@ bool MatrixEngine::loadFromFd(int fd, bool take_ownership, const EngineConfig& c
     model_ = m;
     probe_ = std::move(p);
     config_ = cfg;
-    active_gpu_layers_ = chosen_gpu;
 
+    if (on_progress) on_progress(0.92f, "Inicializando KV-cache y threadpool big.LITTLE...");
     if (!ensureContextLocked(out_err)) {
-        if (active_gpu_layers_ > 0) {
-            // Reintentar contexto en modo solo CPU si fallo la reserva Vulkan
-            MLOGE("Contexto Vulkan fallo; reintentando en CPU...");
-            llama_model_free(model_);
-            model_ = tryLoad(0);
-            active_gpu_layers_ = 0;
-            if (!model_ || !ensureContextLocked(out_err)) {
-                freeModelLocked();
-                return false;
-            }
-        } else {
-            freeModelLocked();
-            return false;
-        }
+        freeModelLocked();
+        return false;
     }
 
+    if (on_progress) on_progress(1.0f, "Modelo listo");
     cancel_flag_.store(false, std::memory_order_release);
     state_.store(EngineState::ReadyActive, std::memory_order_release);
     return true;
@@ -340,15 +405,47 @@ bool MatrixEngine::loadFromFd(int fd, bool take_ownership, const EngineConfig& c
     probe_ = std::move(p);
     config_ = cfg;
     history_.clear();
+    if (on_progress) on_progress(1.0f, "Modelo listo");
     cancel_flag_.store(false, std::memory_order_release);
     state_.store(EngineState::ReadyActive, std::memory_order_release);
     return true;
 #endif
 }
 
+void MatrixEngine::updateRuntimeConfig(
+        float temperature,
+        float top_p,
+        int32_t top_k,
+        float repeat_penalty,
+        int32_t max_tokens,
+        bool enable_thinking,
+        const std::string& system_prompt) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    config_.temperature = temperature;
+    config_.top_p = top_p;
+    config_.top_k = top_k;
+    config_.repeat_penalty = repeat_penalty;
+    config_.max_tokens = max_tokens;
+    config_.enable_thinking = enable_thinking;
+    if (!system_prompt.empty()) {
+        config_.system_prompt = system_prompt;
+    }
+}
+
 void MatrixEngine::clearHistory() {
     std::lock_guard<std::mutex> lock(mutex_);
     history_.clear();
+#ifdef MATRIX_WITH_LLAMA
+    kv_tokens_.clear();
+    if (ctx_ != nullptr) {
+        llama_memory_clear(llama_get_memory(ctx_), true);
+    }
+#endif
+}
+
+void MatrixEngine::setHistory(const std::vector<std::pair<std::string, std::string>>& hist) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    history_ = hist;
 #ifdef MATRIX_WITH_LLAMA
     kv_tokens_.clear();
     if (ctx_ != nullptr) {
@@ -377,7 +474,9 @@ bool MatrixEngine::generateStream(const std::string& prompt, const StreamCallbac
                 ttft_ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t0).count();
             }
-            if (cb.on_thinking) cb.on_thinking(t);
+            if (config_.enable_thinking && cb.on_thinking) {
+                cb.on_thinking(t);
+            }
         },
         [&](const std::string& c) {
             if (!got_first) {
@@ -407,10 +506,9 @@ bool MatrixEngine::generateStream(const std::string& prompt, const StreamCallbac
     const llama_vocab* vocab = llama_model_get_vocab(model_);
     const bool add_bos = llama_vocab_get_add_bos(vocab);
 
-    // Recortar turnos viejos si excedemos el 80% del contexto configurado
     std::vector<llama_token> tokens;
     while (true) {
-        const std::string formatted = formatConversationPrompt(model_, history_);
+        const std::string formatted = formatConversationPrompt(model_, config_, history_);
         int32_t n_tok = -llama_tokenize(
             vocab, formatted.c_str(), static_cast<int32_t>(formatted.size()),
             nullptr, 0, add_bos, true);
@@ -438,19 +536,17 @@ bool MatrixEngine::generateStream(const std::string& prompt, const StreamCallbac
     const int32_t n_tok = static_cast<int32_t>(tokens.size());
     prompt_tokens = n_tok;
 
-    // Reutilizacion real del KV-cache por coincidencia de prefijo (LCP)
+    // Reutilizacion real del KV-cache por prefijo comun (LCP)
     size_t common = 0;
     const size_t min_len = std::min(kv_tokens_.size(), tokens.size());
     while (common < min_len && kv_tokens_[common] == tokens[common]) {
         ++common;
     }
-    // Asegurar al menos 1 token para evaluar logits al final
     if (common == tokens.size() && common > 0) {
         --common;
     }
 
     if (common < kv_tokens_.size()) {
-        // Si divergio del prefijo, limpiar KV desde la posicion comun (o limpiar si no soportado)
         if (!llama_memory_seq_rm(llama_get_memory(ctx_), 0, static_cast<llama_pos>(common), -1)) {
             llama_memory_clear(llama_get_memory(ctx_), true);
             common = 0;
@@ -459,7 +555,6 @@ bool MatrixEngine::generateStream(const std::string& prompt, const StreamCallbac
     }
     cached_tokens = static_cast<int32_t>(common);
 
-    // Evaluar solo los tokens nuevos en microbatches de n_ubatch (128)
     const int32_t chunk_sz = std::max(1, config_.n_ubatch);
     bool decode_ok = true;
     for (int32_t i = cached_tokens; i < n_tok; i += chunk_sz) {
@@ -479,10 +574,20 @@ bool MatrixEngine::generateStream(const std::string& prompt, const StreamCallbac
     if (decode_ok && !cancel_flag_.load(std::memory_order_acquire)) {
         auto sparams = llama_sampler_chain_default_params();
         llama_sampler* smpl = llama_sampler_chain_init(sparams);
-        llama_sampler_chain_add(smpl, llama_sampler_init_top_k(40));
-        llama_sampler_chain_add(smpl, llama_sampler_init_top_p(0.9f, 1));
-        llama_sampler_chain_add(smpl, llama_sampler_init_temp(config_.temperature));
-        llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+        if (config_.repeat_penalty > 1.01f) {
+            llama_sampler_chain_add(
+                smpl,
+                llama_sampler_init_penalties(
+                    llama_vocab_n_tokens(vocab), 64, config_.repeat_penalty, 0.0f, 0.0f));
+        }
+        llama_sampler_chain_add(smpl, llama_sampler_init_top_k(std::max(1, config_.top_k)));
+        llama_sampler_chain_add(smpl, llama_sampler_init_top_p(std::clamp(config_.top_p, 0.05f, 1.0f), 1));
+        if (config_.temperature <= 0.01f) {
+            llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
+        } else {
+            llama_sampler_chain_add(smpl, llama_sampler_init_temp(config_.temperature));
+            llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+        }
 
         char piece_buf[256];
         const int32_t max_gen = std::min(
@@ -524,10 +629,7 @@ bool MatrixEngine::generateStream(const std::string& prompt, const StreamCallbac
     state_.store(EngineState::Generating, std::memory_order_release);
     prompt_tokens = static_cast<int32_t>(prompt.size() / 4 + 1);
     const std::string demo_chunks[] = {
-        "<thi", "nk>Modelo zero-copy montado (",
-        probe_.entry_name, ", ",
-        std::to_string(probe_.tensor_count),
-        " tensores, ", accelerators_summary_, ").</thi", "nk>\n",
+        "<thi", "nk>Modelo zero-copy montado (", probe_.entry_name, ").</thi", "nk>\n",
         "Motor nativo MatrixSinergy listo. Recibido: ", prompt
     };
     for (const auto& ch : demo_chunks) {
@@ -550,7 +652,6 @@ bool MatrixEngine::generateStream(const std::string& prompt, const StreamCallbac
     m.generated_tokens = gen_tokens;
     m.tokens_per_sec = gen_tokens > 0 ? (gen_tokens * 1000.0 / gen_ms) : 0.0;
     m.cancelled = cancel_flag_.load(std::memory_order_acquire);
-    m.used_gpu = (active_gpu_layers_ > 0);
 
     state_.store(EngineState::ReadyActive, std::memory_order_release);
     if (cb.on_complete) cb.on_complete(m);

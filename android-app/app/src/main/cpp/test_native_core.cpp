@@ -49,10 +49,10 @@ int main(int argc, char** argv) {
         cfg.n_batch = 512;
         cfg.n_ubatch = 128;
         cfg.max_tokens = max_tok;
-        cfg.use_vulkan = false;
+        cfg.repack_weights = true;
 
         std::string err;
-        bool ok = eng.loadFromFd(fd, true, cfg, &err);
+        bool ok = eng.loadFromFd(fd, true, cfg, nullptr, &err);
         if (!ok) {
             std::fprintf(stderr, "loadFromFd failed: %s\n", err.c_str());
             return 1;

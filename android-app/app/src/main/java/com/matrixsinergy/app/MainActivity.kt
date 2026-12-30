@@ -31,7 +31,7 @@ class MainActivity : ComponentActivity() {
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             val binder = service as? ModelOrchestratorService.LocalBinder ?: return
-            vm.attachService(binder.getService())
+            vm.attachService(applicationContext, binder.getService())
             bound = true
         }
 
@@ -59,6 +59,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val pickGgufToPackLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            vm.packGgufToAssetPack(this, uri, queryDisplayName(uri))
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
@@ -82,9 +90,8 @@ class MainActivity : ComponentActivity() {
             MatrixTheme {
                 ChatScreen(
                     vm = vm,
-                    onPickModel = {
-                        pickModelLauncher.launch(arrayOf("*/*"))
-                    }
+                    onPickModel = { pickModelLauncher.launch(arrayOf("*/*")) },
+                    onPickGgufToPack = { pickGgufToPackLauncher.launch(arrayOf("*/*")) },
                 )
             }
         }

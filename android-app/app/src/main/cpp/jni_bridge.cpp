@@ -3,6 +3,8 @@
 
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace {
 std::unique_ptr<matrix::MatrixEngine> g_engine;
@@ -11,6 +13,14 @@ matrix::MatrixEngine& engine() {
     if (!g_engine) g_engine = std::make_unique<matrix::MatrixEngine>();
     return *g_engine;
 }
+
+std::string jstrToStd(JNIEnv* env, jstring js) {
+    if (!js) return "";
+    const char* raw = env->GetStringUTFChars(js, nullptr);
+    std::string out = raw ? raw : "";
+    if (raw) env->ReleaseStringUTFChars(js, raw);
+    return out;
+}
 } // namespace
 
 extern "C" {
@@ -18,10 +28,7 @@ extern "C" {
 JNIEXPORT void JNICALL
 Java_com_matrixsinergy_app_engine_NativeEngine_nativeInit(
         JNIEnv* env, jobject, jstring jBackendDir) {
-    const char* raw = jBackendDir ? env->GetStringUTFChars(jBackendDir, nullptr) : nullptr;
-    std::string dir = raw ? raw : "";
-    if (raw) env->ReleaseStringUTFChars(jBackendDir, raw);
-    engine().initBackends(dir);
+    engine().initBackends(jstrToStd(env, jBackendDir));
 }
 
 JNIEXPORT jstring JNICALL
@@ -29,45 +36,75 @@ Java_com_matrixsinergy_app_engine_NativeEngine_nativeGetTopology(JNIEnv* env, jo
     return env->NewStringUTF(engine().acceleratorsSummary().c_str());
 }
 
-JNIEXPORT jboolean JNICALL
-Java_com_matrixsinergy_app_engine_NativeEngine_nativeHasGpu(JNIEnv*, jobject) {
-    return engine().hasGpuBackend() ? JNI_TRUE : JNI_FALSE;
-}
-
 JNIEXPORT jstring JNICALL
 Java_com_matrixsinergy_app_engine_NativeEngine_nativeLoadFromFd(
-        JNIEnv* env, jobject, jint fd, jint nCtx, jint nBatch, jint nUbatch,
-        jboolean useVulkan, jint gpuLayers, jfloat temperature) {
+        JNIEnv* env, jobject,
+        jint fd, jint nCtx, jint nBatch, jint nUbatch,
+        jint threadsOverride, jboolean repackWeights, jboolean enableThinking,
+        jstring jKvType, jfloat temperature, jfloat topP, jint topK,
+        jfloat repeatPenalty, jint maxTokens, jstring jSystemPrompt,
+        jobject progressCb) {
     matrix::EngineConfig cfg;
     cfg.n_ctx = nCtx;
     cfg.n_batch = nBatch;
     cfg.n_ubatch = nUbatch;
-    cfg.use_vulkan = (useVulkan == JNI_TRUE);
-    cfg.gpu_layers = gpuLayers;
+    cfg.threads_override = threadsOverride;
+    cfg.repack_weights = (repackWeights == JNI_TRUE);
+    cfg.enable_thinking = (enableThinking == JNI_TRUE);
+    cfg.kv_type = jstrToStd(env, jKvType);
+    if (cfg.kv_type.empty()) cfg.kv_type = "q4_0";
     cfg.temperature = temperature;
+    cfg.top_p = topP;
+    cfg.top_k = topK;
+    cfg.repeat_penalty = repeatPenalty;
+    cfg.max_tokens = maxTokens;
+    std::string sys = jstrToStd(env, jSystemPrompt);
+    if (!sys.empty()) cfg.system_prompt = sys;
+
+    jmethodID mProg = nullptr;
+    if (progressCb) {
+        jclass pcls = env->GetObjectClass(progressCb);
+        mProg = env->GetMethodID(pcls, "onProgress", "(FLjava/lang/String;)V");
+    }
+
+    matrix::LoadProgressCallback on_prog = [&](float p, const std::string& stage) {
+        if (!progressCb || !mProg) return;
+        jstring s = env->NewStringUTF(stage.c_str());
+        env->CallVoidMethod(progressCb, mProg, static_cast<jfloat>(p), s);
+        env->DeleteLocalRef(s);
+    };
 
     std::string err;
-    if (!engine().loadFromFd(static_cast<int>(fd), true, cfg, &err)) {
+    if (!engine().loadFromFd(static_cast<int>(fd), true, cfg, on_prog, &err)) {
         return env->NewStringUTF(("ERROR:" + err).c_str());
     }
     const auto& p = engine().modelInfo();
     std::string ok = "OK:" + p.entry_name + "|" + std::to_string(p.data_size) +
                      "|" + std::to_string(p.tensor_count) +
-                     "|" + (engine().isUsingGpu() ? "1" : "0");
+                     "|" + std::to_string(p.gguf_version) +
+                     "|" + std::to_string(static_cast<int>(p.format));
     return env->NewStringUTF(ok.c_str());
+}
+
+JNIEXPORT void JNICALL
+Java_com_matrixsinergy_app_engine_NativeEngine_nativeUpdateRuntimeConfig(
+        JNIEnv* env, jobject,
+        jfloat temperature, jfloat topP, jint topK, jfloat repeatPenalty,
+        jint maxTokens, jboolean enableThinking, jstring jSystemPrompt) {
+    engine().updateRuntimeConfig(
+        temperature, topP, topK, repeatPenalty, maxTokens,
+        enableThinking == JNI_TRUE, jstrToStd(env, jSystemPrompt));
 }
 
 JNIEXPORT void JNICALL
 Java_com_matrixsinergy_app_engine_NativeEngine_nativeGenerate(
         JNIEnv* env, jobject, jstring jPrompt, jobject callback) {
-    const char* raw = env->GetStringUTFChars(jPrompt, nullptr);
-    std::string prompt = raw ? raw : "";
-    if (raw) env->ReleaseStringUTFChars(jPrompt, raw);
+    std::string prompt = jstrToStd(env, jPrompt);
 
     jclass cls = env->GetObjectClass(callback);
     jmethodID mThink = env->GetMethodID(cls, "onThinkingBytes", "([B)V");
     jmethodID mContent = env->GetMethodID(cls, "onContentBytes", "([B)V");
-    jmethodID mDone = env->GetMethodID(cls, "onComplete", "(DDIIIDZZ)V");
+    jmethodID mDone = env->GetMethodID(cls, "onComplete", "(DDIIIDZ)V");
     jmethodID mErr = env->GetMethodID(cls, "onError", "(Ljava/lang/String;)V");
 
     auto sendBytes = [&](jmethodID mid, const std::string& s) {
@@ -88,8 +125,7 @@ Java_com_matrixsinergy_app_engine_NativeEngine_nativeGenerate(
                             m.ttft_ms, m.total_ms, m.prompt_tokens,
                             m.cached_tokens, m.generated_tokens,
                             m.tokens_per_sec,
-                            m.cancelled ? JNI_TRUE : JNI_FALSE,
-                            m.used_gpu ? JNI_TRUE : JNI_FALSE);
+                            m.cancelled ? JNI_TRUE : JNI_FALSE);
     };
     cb.on_error = [&](const std::string& e) {
         jstring s = env->NewStringUTF(e.c_str());
@@ -103,6 +139,26 @@ Java_com_matrixsinergy_app_engine_NativeEngine_nativeGenerate(
 JNIEXPORT void JNICALL
 Java_com_matrixsinergy_app_engine_NativeEngine_nativeClearHistory(JNIEnv*, jobject) {
     engine().clearHistory();
+}
+
+JNIEXPORT void JNICALL
+Java_com_matrixsinergy_app_engine_NativeEngine_nativeSetHistory(
+        JNIEnv* env, jobject, jobjectArray jRoles, jobjectArray jContents) {
+    std::vector<std::pair<std::string, std::string>> hist;
+    if (jRoles && jContents) {
+        jsize n = env->GetArrayLength(jRoles);
+        jsize m = env->GetArrayLength(jContents);
+        jsize count = n < m ? n : m;
+        hist.reserve(static_cast<size_t>(count));
+        for (jsize i = 0; i < count; ++i) {
+            auto r = static_cast<jstring>(env->GetObjectArrayElement(jRoles, i));
+            auto c = static_cast<jstring>(env->GetObjectArrayElement(jContents, i));
+            hist.emplace_back(jstrToStd(env, r), jstrToStd(env, c));
+            if (r) env->DeleteLocalRef(r);
+            if (c) env->DeleteLocalRef(c);
+        }
+    }
+    engine().setHistory(hist);
 }
 
 JNIEXPORT void JNICALL

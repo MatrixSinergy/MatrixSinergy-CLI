@@ -194,11 +194,21 @@ ModelProbeResult probeModelFd(int fd) {
         return res;
     }
     struct stat st{};
-    if (::fstat(fd, &st) != 0 || st.st_size <= 24) {
-        res.error = "No se pudo consultar tamano del archivo";
+    uint64_t file_size = 0;
+    if (::fstat(fd, &st) == 0 && st.st_size > 24) {
+        file_size = static_cast<uint64_t>(st.st_size);
+    } else {
+        // Fallback para proveedores SAF (ej. TB321FU / DocumentsProvider) donde fstat puede devolver 0
+        off_t end_pos = ::lseek(fd, 0, SEEK_END);
+        if (end_pos > 24) {
+            file_size = static_cast<uint64_t>(end_pos);
+            ::lseek(fd, 0, SEEK_SET);
+        }
+    }
+    if (file_size <= 24) {
+        res.error = "No se pudo consultar tamano del archivo (SAF/fd vacio)";
         return res;
     }
-    const uint64_t file_size = static_cast<uint64_t>(st.st_size);
 
     uint8_t magic_buf[4];
     if (!preadExact(fd, magic_buf, sizeof(magic_buf), 0)) {
