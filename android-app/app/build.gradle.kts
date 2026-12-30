@@ -22,7 +22,7 @@ android {
 
         externalNativeBuild {
             cmake {
-                cppFlags += listOf("-std=c++20", "-O3", "-fno-exceptions")
+                cppFlags += listOf("-std=c++20", "-O3")
                 arguments += listOf(
                     "-DANDROID_STL=c++_shared",
                     "-DMATRIX_ENABLE_VULKAN=OFF"
