@@ -92,6 +92,7 @@ private:
     llama_context* ctx_ = nullptr;
     ggml_threadpool* threadpool_gen_ = nullptr;
     ggml_threadpool* threadpool_batch_ = nullptr;
+    void (*threadpool_free_fn_)(ggml_threadpool*) = nullptr;
     std::vector<int32_t> kv_tokens_; // tokens ya evaluados en el KV-cache para reuso multi-turno
 #else
     MappedModel mapped_;

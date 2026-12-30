@@ -149,12 +149,17 @@ void MatrixEngine::freeContextLocked() {
         llama_free(ctx_);
         ctx_ = nullptr;
     }
-    if (threadpool_gen_ != nullptr) {
-        ggml_threadpool_free(threadpool_gen_);
+    if (threadpool_free_fn_ != nullptr) {
+        if (threadpool_gen_ != nullptr) {
+            threadpool_free_fn_(threadpool_gen_);
+            threadpool_gen_ = nullptr;
+        }
+        if (threadpool_batch_ != nullptr) {
+            threadpool_free_fn_(threadpool_batch_);
+            threadpool_batch_ = nullptr;
+        }
+    } else {
         threadpool_gen_ = nullptr;
-    }
-    if (threadpool_batch_ != nullptr) {
-        ggml_threadpool_free(threadpool_batch_);
         threadpool_batch_ = nullptr;
     }
 }
@@ -203,24 +208,34 @@ bool MatrixEngine::ensureContextLocked(std::string* out_err) {
         return false;
     }
 
-    auto tp_gen = ggml_threadpool_params_default(topology_.recommended_gen_threads);
-    tp_gen.poll = 0;
-    if (topology_.gen_cpu_mask != 0) {
-        for (int i = 0; i < 64 && i < GGML_MAX_N_THREADS; ++i) {
-            tp_gen.cpumask[i] = ((topology_.gen_cpu_mask >> i) & 1ULL) != 0;
+    if (auto* cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
+        auto* reg = ggml_backend_dev_backend_reg(cpu_dev);
+        auto* new_fn = reinterpret_cast<ggml_threadpool* (*)(ggml_threadpool_params*)>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_new"));
+        threadpool_free_fn_ = reinterpret_cast<void (*)(ggml_threadpool*)>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_free"));
+        if (new_fn && threadpool_free_fn_) {
+            auto tp_gen = ggml_threadpool_params_default(topology_.recommended_gen_threads);
+            tp_gen.poll = 0;
+            tp_gen.paused = true;
+            if (topology_.gen_cpu_mask != 0) {
+                for (int i = 0; i < 64 && i < GGML_MAX_N_THREADS; ++i) {
+                    tp_gen.cpumask[i] = ((topology_.gen_cpu_mask >> i) & 1ULL) != 0;
+                }
+            }
+            auto tp_batch = ggml_threadpool_params_default(topology_.recommended_batch_threads);
+            tp_batch.poll = 0;
+            if (topology_.batch_cpu_mask != 0) {
+                for (int i = 0; i < 64 && i < GGML_MAX_N_THREADS; ++i) {
+                    tp_batch.cpumask[i] = ((topology_.batch_cpu_mask >> i) & 1ULL) != 0;
+                }
+            }
+            threadpool_batch_ = new_fn(&tp_batch);
+            threadpool_gen_ = new_fn(&tp_gen);
+            if (threadpool_gen_ && threadpool_batch_) {
+                llama_attach_threadpool(ctx_, threadpool_gen_, threadpool_batch_);
+            }
         }
-    }
-    auto tp_batch = ggml_threadpool_params_default(topology_.recommended_batch_threads);
-    tp_batch.poll = 0;
-    if (topology_.batch_cpu_mask != 0) {
-        for (int i = 0; i < 64 && i < GGML_MAX_N_THREADS; ++i) {
-            tp_batch.cpumask[i] = ((topology_.batch_cpu_mask >> i) & 1ULL) != 0;
-        }
-    }
-    threadpool_gen_ = ggml_threadpool_new(&tp_gen);
-    threadpool_batch_ = ggml_threadpool_new(&tp_batch);
-    if (threadpool_gen_ && threadpool_batch_) {
-        llama_attach_threadpool(ctx_, threadpool_gen_, threadpool_batch_);
     }
     kv_tokens_.clear();
     MLOGI("Contexto listo: ctx=%d ubatch=%d gpu_layers=%d %s",
