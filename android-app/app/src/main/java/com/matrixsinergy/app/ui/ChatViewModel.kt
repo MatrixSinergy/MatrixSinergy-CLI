@@ -1,19 +1,19 @@
 package com.matrixsinergy.app.ui
 
-import android.app.ActivityManager
 import android.content.Context
 import android.net.Uri
 import android.os.PowerManager
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.matrixsinergy.app.engine.AgentMode
 import com.matrixsinergy.app.engine.AttachmentItem
 import com.matrixsinergy.app.engine.EngineHolder
 import com.matrixsinergy.app.engine.EngineSettings
 import com.matrixsinergy.app.engine.EngineState
+import com.matrixsinergy.app.engine.GpuProfile
 import com.matrixsinergy.app.engine.ModelDescriptor
 import com.matrixsinergy.app.engine.NativeEngine
 import com.matrixsinergy.app.engine.PerfPreset
-import com.matrixsinergy.app.engine.StreamEvent
 import com.matrixsinergy.app.service.ModelOrchestratorService
 import com.matrixsinergy.app.storage.AppPrefs
 import com.matrixsinergy.app.storage.AppThemeMode
@@ -23,6 +23,8 @@ import com.matrixsinergy.app.storage.LocalAssetPack
 import com.matrixsinergy.app.storage.SavedChatSummary
 import com.matrixsinergy.app.tools.AttachmentHelper
 import com.matrixsinergy.app.tools.ShellTool
+import com.matrixsinergy.app.tools.SystemMonitor
+import com.matrixsinergy.app.tools.SystemTelemetry
 import com.matrixsinergy.app.tools.VoiceManager
 import com.matrixsinergy.app.tools.WebTool
 import kotlinx.coroutines.Dispatchers
@@ -40,16 +42,20 @@ import java.io.File
 data class ChatMessage(
     val id: Long,
     val isUser: Boolean,
+    val agentRole: String = "MatrixSinergy",
     val thinking: String = "",
     val content: String = "",
+    val liveProgress: String = "",
     val stats: String = "",
     val isStreaming: Boolean = false,
+    val failed: Boolean = false,
+    val retryPrompt: String? = null,
 )
 
 data class ChatUiState(
     val themeMode: AppThemeMode = AppThemeMode.MATRIX,
     val topology: String = "Inicializando motor Asset ARM64...",
-    val ramSummary: String = "",
+    val telemetry: SystemTelemetry = SystemTelemetry(),
     val batteryUnrestricted: Boolean = false,
     val localAdbAvailable: Boolean = false,
     val gpuCrashReverted: Boolean = false,
@@ -59,7 +65,7 @@ data class ChatUiState(
     val isSpeaking: Boolean = false,
     val settings: EngineSettings = EngineHolder.settingsFlow.value,
     val activeModel: ModelDescriptor? = EngineHolder.activeModelFlow.value,
-    val engineState: EngineState = EngineState.COLD_UNLOADED,
+    val engineState: EngineState = EngineHolder.engineStateFlow.value,
     val messages: List<ChatMessage> = EngineHolder.messagesFlow.value,
     val pendingAttachments: List<AttachmentItem> = emptyList(),
     val isLoadingModel: Boolean = false,
@@ -71,7 +77,7 @@ data class ChatUiState(
     val assetPacks: List<LocalAssetPack> = emptyList(),
     val assetPackDirPath: String = "",
     val savedChats: List<SavedChatSummary> = emptyList(),
-    val isGenerating: Boolean = false,
+    val isGenerating: Boolean = EngineHolder.isGeneratingFlow.value,
     val statusBanner: String = EngineHolder.statusBannerFlow.value,
 )
 
@@ -83,15 +89,20 @@ class ChatViewModel : ViewModel() {
     private var service: ModelOrchestratorService? = null
     private var appContext: Context? = null
     private var voiceManager: VoiceManager? = null
-    private var generationJob: Job? = null
-    private var uiFlushJob: Job? = null
-    private var nextId = (EngineHolder.messagesFlow.value.maxOfOrNull { it.id } ?: 0L) + 1L
+    private var telemetryJob: Job? = null
+    private var observersStarted = false
 
     private fun engineOrNull(): NativeEngine? = appContext?.let { EngineHolder.get(it) }
 
     fun initialize(context: Context) {
         val ctx = context.applicationContext
         appContext = ctx
+
+        if (!observersStarted) {
+            observersStarted = true
+            startProcessObservers()
+        }
+
         if (voiceManager == null) {
             voiceManager = VoiceManager(ctx).also { vm ->
                 viewModelScope.launch {
@@ -101,28 +112,28 @@ class ChatViewModel : ViewModel() {
                 }
             }
         }
+
+        startTelemetryLoop(ctx)
+
         viewModelScope.launch {
             val data = withContext(Dispatchers.IO) {
                 val eng = EngineHolder.get(ctx)
-                val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-                val mi = ActivityManager.MemoryInfo()
-                am.getMemoryInfo(mi)
-                val availMb = mi.availMem / (1024 * 1024)
-                val totalMb = mi.totalMem / (1024 * 1024)
+                val tel = SystemMonitor.sample(ctx)
                 val pm = ctx.getSystemService(Context.POWER_SERVICE) as PowerManager
                 val unrestricted = pm.isIgnoringBatteryOptimizations(ctx.packageName)
-                val autoPreset = if (totalMb <= 4400) PerfPreset.CTX_2K else PerfPreset.CTX_4K
+                val autoPreset = if (tel.sysTotalMb <= 4400) PerfPreset.CTX_2K else PerfPreset.CTX_4K
                 InitData(
                     theme = AppPrefs.getTheme(ctx),
                     webEnabled = AppPrefs.isWebEnabled(ctx),
                     shellEnabled = AppPrefs.isShellEnabled(ctx),
                     autoTts = AppPrefs.isAutoTtsEnabled(ctx),
-                    useVulkan = AppPrefs.isGpuRequested(ctx),
+                    gpuProfile = AppPrefs.getGpuProfile(ctx),
+                    agentMode = AppPrefs.getAgentMode(ctx),
                     gpuCrashReverted = EngineHolder.gpuCrashRevertedFlow.value,
                     localAdb = ShellTool.isLocalAdbAvailable(),
                     topology = eng.getTopologySummary(),
                     state = eng.getState(),
-                    ramSummary = "RAM libre: $availMb MB / $totalMb MB",
+                    telemetry = tel,
                     batteryUnrestricted = unrestricted,
                     packs = AssetPackBuilder.listPacks(ctx),
                     dirPath = AssetPackBuilder.assetPackDir(ctx).absolutePath,
@@ -131,20 +142,22 @@ class ChatViewModel : ViewModel() {
                 )
             }
             val existingModel = EngineHolder.activeModelFlow.value
-            val existingMessages = EngineHolder.messagesFlow.value
             val baseSettings = if (existingModel != null) {
-                EngineHolder.settingsFlow.value.copy(useVulkan = data.useVulkan)
+                EngineHolder.settingsFlow.value.copy(
+                    gpuProfile = data.gpuProfile,
+                    agentMode = data.agentMode,
+                )
             } else {
                 EngineHolder.settingsFlow.value.copy(
                     preset = data.autoPreset,
                     nCtx = data.autoPreset.nCtx,
                     nBatch = data.autoPreset.nBatch,
                     nUbatch = data.autoPreset.nUbatch,
-                    useVulkan = data.useVulkan,
+                    gpuProfile = data.gpuProfile,
+                    agentMode = data.agentMode,
                 )
             }
             EngineHolder.settingsFlow.value = baseSettings
-            nextId = (existingMessages.maxOfOrNull { it.id } ?: 0L) + 1L
 
             _uiState.update { cur ->
                 cur.copy(
@@ -156,22 +169,63 @@ class ChatViewModel : ViewModel() {
                     localAdbAvailable = data.localAdb,
                     topology = data.topology,
                     engineState = data.state,
-                    ramSummary = data.ramSummary,
+                    telemetry = data.telemetry,
                     batteryUnrestricted = data.batteryUnrestricted,
                     assetPacks = data.packs,
                     assetPackDirPath = data.dirPath,
                     savedChats = data.chats,
                     activeModel = existingModel,
-                    messages = existingMessages,
+                    messages = EngineHolder.messagesFlow.value,
                     settings = baseSettings,
+                    isGenerating = EngineHolder.isGeneratingFlow.value,
                     statusBanner = EngineHolder.statusBannerFlow.value,
                 )
             }
         }
     }
 
+    private fun startProcessObservers() {
+        viewModelScope.launch {
+            EngineHolder.messagesFlow.collect { msgs ->
+                _uiState.update { it.copy(messages = msgs) }
+            }
+        }
+        viewModelScope.launch {
+            EngineHolder.isGeneratingFlow.collect { gen ->
+                _uiState.update { it.copy(isGenerating = gen) }
+            }
+        }
+        viewModelScope.launch {
+            EngineHolder.engineStateFlow.collect { st ->
+                _uiState.update { it.copy(engineState = st) }
+            }
+        }
+        viewModelScope.launch {
+            EngineHolder.activeModelFlow.collect { m ->
+                _uiState.update { it.copy(activeModel = m) }
+            }
+        }
+        viewModelScope.launch {
+            EngineHolder.statusBannerFlow.collect { b ->
+                _uiState.update { it.copy(statusBanner = b) }
+            }
+        }
+    }
+
+    private fun startTelemetryLoop(ctx: Context) {
+        telemetryJob?.cancel()
+        telemetryJob = viewModelScope.launch(Dispatchers.IO) {
+            while (isActive) {
+                val sample = SystemMonitor.sample(ctx)
+                _uiState.update { it.copy(telemetry = sample) }
+                delay(2500L)
+            }
+        }
+    }
+
     fun attachService(svc: ModelOrchestratorService) {
         service = svc
+        EngineHolder.attachService(svc)
     }
 
     fun setThemeMode(mode: AppThemeMode) {
@@ -198,10 +252,16 @@ class ChatViewModel : ViewModel() {
         _uiState.update { it.copy(autoTtsEnabled = enabled) }
     }
 
-    fun setUseVulkan(enabled: Boolean) {
+    fun setGpuProfile(profile: GpuProfile) {
         val ctx = appContext ?: return
-        AppPrefs.setGpuRequested(ctx, enabled)
-        updateSettings { it.copy(useVulkan = enabled) }
+        AppPrefs.setGpuProfile(ctx, profile)
+        updateSettings { it.copy(gpuProfile = profile) }
+    }
+
+    fun setAgentMode(mode: AgentMode) {
+        val ctx = appContext ?: return
+        AppPrefs.setAgentMode(ctx, mode)
+        updateSettings { it.copy(agentMode = mode) }
     }
 
     fun speakText(text: String) {
@@ -229,18 +289,14 @@ class ChatViewModel : ViewModel() {
     fun refreshSystemStatus() {
         val ctx = appContext ?: return
         viewModelScope.launch(Dispatchers.IO) {
-            val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-            val mi = ActivityManager.MemoryInfo()
-            am.getMemoryInfo(mi)
-            val availMb = mi.availMem / (1024 * 1024)
-            val totalMb = mi.totalMem / (1024 * 1024)
+            val tel = SystemMonitor.sample(ctx)
             val pm = ctx.getSystemService(Context.POWER_SERVICE) as PowerManager
             val unrestricted = pm.isIgnoringBatteryOptimizations(ctx.packageName)
             val packs = AssetPackBuilder.listPacks(ctx)
             val chats = ChatRepository.listChats(ctx)
             _uiState.update {
                 it.copy(
-                    ramSummary = "RAM libre: $availMb MB / $totalMb MB",
+                    telemetry = tel,
                     batteryUnrestricted = unrestricted,
                     assetPacks = packs,
                     savedChats = chats,
@@ -289,7 +345,7 @@ class ChatViewModel : ViewModel() {
         appContext = ctx
         if (_uiState.value.isPackingAsset || _uiState.value.isLoadingModel) return
         service?.acquireWakeLock()
-        setStatus("Creando .pak en Android/data/.../assetpacks/")
+        EngineHolder.statusBannerFlow.value = "Creando .pak en Android/data/.../assetpacks/"
         _uiState.update {
             it.copy(
                 isPackingAsset = true,
@@ -303,7 +359,7 @@ class ChatViewModel : ViewModel() {
             }
             res.onSuccess { pack ->
                 val packs = withContext(Dispatchers.IO) { AssetPackBuilder.listPacks(ctx) }
-                setStatus("Asset Pack creado: ${pack.file.name}. Montando...")
+                EngineHolder.statusBannerFlow.value = "Asset Pack creado: ${pack.file.name}. Montando..."
                 _uiState.update {
                     it.copy(
                         isPackingAsset = false,
@@ -315,7 +371,7 @@ class ChatViewModel : ViewModel() {
                 loadModelFromFile(pack.file)
             }.onFailure { err ->
                 service?.releaseWakeLock()
-                setStatus("Error creando .pak: ${err.message}")
+                EngineHolder.statusBannerFlow.value = "Error creando .pak: ${err.message}"
                 _uiState.update {
                     it.copy(
                         isPackingAsset = false,
@@ -343,7 +399,7 @@ class ChatViewModel : ViewModel() {
         persistCurrentChat()
         service?.acquireWakeLock()
         val settings = _uiState.value.settings
-        setStatus("Montando ${file.name} (Zero-Copy)...")
+        EngineHolder.statusBannerFlow.value = "Montando ${file.name} (Zero-Copy Directo)..."
         _uiState.update {
             it.copy(
                 isLoadingModel = true,
@@ -351,7 +407,7 @@ class ChatViewModel : ViewModel() {
                 loadStage = "Montando Asset ${file.name}...",
             )
         }
-        viewModelScope.launch {
+        EngineHolder.engineScope.launch {
             val res = eng.loadModelFromFile(file, settings) { p, stage ->
                 _uiState.update { it.copy(loadProgress = p, loadStage = stage) }
             }
@@ -367,7 +423,7 @@ class ChatViewModel : ViewModel() {
         persistCurrentChat()
         service?.acquireWakeLock()
         val settings = _uiState.value.settings
-        setStatus("Montando $displayName (Zero-Copy)...")
+        EngineHolder.statusBannerFlow.value = "Montando $displayName (Zero-Copy)..."
         _uiState.update {
             it.copy(
                 isLoadingModel = true,
@@ -375,7 +431,7 @@ class ChatViewModel : ViewModel() {
                 loadStage = "Abriendo $displayName...",
             )
         }
-        viewModelScope.launch {
+        EngineHolder.engineScope.launch {
             val res = eng.loadModelFromUri(ctx, uri, displayName, settings) { p, stage ->
                 _uiState.update { it.copy(loadProgress = p, loadStage = stage) }
             }
@@ -393,45 +449,45 @@ class ChatViewModel : ViewModel() {
             val savedMsgs = withContext(Dispatchers.IO) {
                 ChatRepository.loadChat(context, desc.displayName)
             }
-            nextId = (savedMsgs.maxOfOrNull { it.id } ?: 0L) + 1L
+            EngineHolder.syncIdCounter(savedMsgs)
             withContext(Dispatchers.IO) {
                 val pairs = savedMsgs.map { m ->
                     (if (m.isUser) "user" else "assistant") to m.content
                 }.filter { it.second.isNotBlank() }
                 eng.setHistory(pairs)
             }
-            val fmtTag = if (desc.isPak) "Asset .pak 4KB" else "GGUF Zero-Copy"
-            val accelTag = if (desc.usedGpu) "GPU Vulkan" else "CPU ARM64"
+            val fmtTag = when {
+                desc.isPak && desc.isDirectAsset -> "Asset .pak Directo"
+                desc.isPak -> "Asset .pak SAF"
+                desc.isDirectAsset -> "GGUF Directo"
+                else -> "GGUF SAF"
+            }
+            val accelTag = if (desc.gpuLayers > 0) "GPU (${desc.gpuLayers}L)" else "CPU ARM64"
             val banner = "$fmtTag · $accelTag · KV q4_0 · ctx ${desc.nCtx}/${desc.trainCtx}"
             service?.touchActivity("${desc.displayName} · $accelTag · ctx ${desc.nCtx}")
             val chats = withContext(Dispatchers.IO) { ChatRepository.listChats(context) }
             EngineHolder.activeModelFlow.value = desc
             EngineHolder.messagesFlow.value = savedMsgs
+            EngineHolder.engineStateFlow.value = eng.getState()
             EngineHolder.statusBannerFlow.value = banner
             _uiState.update {
                 it.copy(
                     isLoadingModel = false,
                     loadProgress = 1f,
                     loadStage = "",
-                    activeModel = desc,
-                    messages = savedMsgs,
                     savedChats = chats,
                     topology = eng.getTopologySummary(),
-                    engineState = eng.getState(),
-                    statusBanner = banner,
                 )
             }
             refreshSystemStatus()
         }.onFailure { err ->
-            val banner = "Error al montar: ${err.message}"
-            EngineHolder.statusBannerFlow.value = banner
+            EngineHolder.engineStateFlow.value = eng.getState()
+            EngineHolder.statusBannerFlow.value = "Error al montar: ${err.message}"
             _uiState.update {
                 it.copy(
                     isLoadingModel = false,
                     loadProgress = 0f,
                     loadStage = "",
-                    engineState = eng.getState(),
-                    statusBanner = banner,
                 )
             }
         }
@@ -442,7 +498,13 @@ class ChatViewModel : ViewModel() {
         stopGeneration()
     }
 
+    fun retryPrompt(prompt: String) {
+        if (prompt.isBlank()) return
+        sendPrompt(prompt)
+    }
+
     fun sendPrompt(rawPrompt: String) {
+        val ctx = appContext ?: return
         val clean = rawPrompt.trim()
         val attachments = _uiState.value.pendingAttachments
         if ((clean.isEmpty() && attachments.isEmpty()) || _uiState.value.isGenerating || _uiState.value.isLoadingModel) {
@@ -450,202 +512,107 @@ class ChatViewModel : ViewModel() {
         }
         _uiState.update { it.copy(pendingAttachments = emptyList()) }
 
-        // Comando /sh <cmd> (ejecucion local en shell de Android)
+        // Atajo manual opcional /sh
         if (clean.startsWith("/sh ") || clean == "/sh") {
-            if (!_uiState.value.shellEnabled) {
-                appendSystemMessage("Shell local desactivado. Activalo en el menu lateral > Herramientas.")
-                return
-            }
             val cmd = clean.removePrefix("/sh").trim()
-            runShellCommandInChat(cmd)
+            runManualShell(ctx, cmd)
             return
         }
 
-        // Comando /web <url|consulta>
+        // Atajo manual opcional /web
         if (clean.startsWith("/web ") || clean == "/web") {
-            if (!_uiState.value.webEnabled) {
-                appendSystemMessage("Acceso Web desactivado. Activalo en el menu lateral > Herramientas.")
-                return
-            }
             val query = clean.removePrefix("/web").trim()
-            runWebQueryInChat(query)
+            runManualWeb(ctx, query)
+            return
+        }
+
+        if (_uiState.value.activeModel == null) {
+            val msg = ChatMessage(
+                id = EngineHolder.nextMsgId(),
+                isUser = false,
+                content = "Monta un modelo `.pak` o `.gguf` primero para ejecutar este prompt.",
+                failed = true,
+                retryPrompt = clean,
+            )
+            EngineHolder.messagesFlow.update { it + msg }
             return
         }
 
         val attachDisplay = if (attachments.isNotEmpty()) {
             val names = attachments.joinToString(", ") { it.displayName }
-            if (clean.isEmpty()) "[Adjuntos: $names]" else "$clean\n\n📎 $names"
+            if (clean.isEmpty()) "[Adjuntos: $names]" else "$clean\n\nAdjuntos: $names"
         } else {
             clean
         }
         val attachContext = AttachmentHelper.formatForPrompt(attachments)
-        val fullPrompt = if (attachContext.isNotEmpty()) {
-            "$attachContext\n$clean".trim()
-        } else {
-            clean
-        }
+        val fullPrompt = if (attachContext.isNotEmpty()) "$attachContext\n$clean".trim() else clean
 
-        dispatchToModel(displayUserText = attachDisplay, modelPrompt = fullPrompt)
+        EngineHolder.runPromptInBackground(
+            context = ctx,
+            displayUserText = attachDisplay,
+            modelPrompt = fullPrompt,
+            retryPayload = clean,
+            shellEnabled = _uiState.value.shellEnabled,
+            webEnabled = _uiState.value.webEnabled,
+            onFinishedSpeak = { finalTxt ->
+                if (_uiState.value.autoTtsEnabled) speakText(finalTxt)
+            },
+        )
     }
 
-    private fun runShellCommandInChat(cmd: String) {
-        val userMsg = ChatMessage(id = nextId++, isUser = true, content = "/sh $cmd")
-        val outId = nextId++
-        val pendingMsg = ChatMessage(id = outId, isUser = false, content = "Ejecutando `$cmd`...", isStreaming = true)
-        appendMessages(listOf(userMsg, pendingMsg))
-
-        viewModelScope.launch {
-            val res = ShellTool.runCommand(cmd, appContext?.filesDir)
-            val body = "```sh\n$ $cmd\n${res.output}\n```"
-            val stat = "Shell · exit ${res.exitCode}"
-            updateMessage(outId) { it.copy(content = body, stats = stat, isStreaming = false) }
+    private fun runManualShell(ctx: Context, cmd: String) {
+        val userMsg = ChatMessage(id = EngineHolder.nextMsgId(), isUser = true, content = "/sh $cmd", retryPrompt = "/sh $cmd")
+        val outId = EngineHolder.nextMsgId()
+        val pending = ChatMessage(id = outId, isUser = false, agentRole = "Shell Local", content = "Ejecutando `$cmd`...", isStreaming = true)
+        EngineHolder.messagesFlow.update { it + userMsg + pending }
+        EngineHolder.engineScope.launch {
+            val res = ShellTool.runCommand(cmd, ctx.filesDir)
+            EngineHolder.messagesFlow.update { list ->
+                list.map {
+                    if (it.id == outId) it.copy(
+                        content = "```sh\n$ $cmd\n${res.output}\n```",
+                        stats = "Shell · exit ${res.exitCode}",
+                        isStreaming = false,
+                    ) else it
+                }
+            }
             persistCurrentChat()
         }
     }
 
-    private fun runWebQueryInChat(query: String) {
-        val userMsg = ChatMessage(id = nextId++, isUser = true, content = "/web $query")
-        val outId = nextId++
-        val pendingMsg = ChatMessage(id = outId, isUser = false, content = "Consultando web: `$query`...", isStreaming = true)
-        appendMessages(listOf(userMsg, pendingMsg))
-
-        viewModelScope.launch {
-            val webText = WebTool.fetchOrSearch(query)
-            if (_uiState.value.activeModel == null) {
-                updateMessage(outId) {
-                    it.copy(
-                        content = "### Resultado Web\n$webText",
-                        stats = "Web · sin modelo activo",
-                        isStreaming = false,
-                    )
-                }
-            } else {
-                updateMessage(outId) {
-                    it.copy(
-                        thinking = "Web consultada (${webText.length} caracteres). Sintetizando respuesta...",
-                        content = "",
-                        isStreaming = true,
-                    )
-                }
-                val promptWithWeb = "Usa la siguiente informacion obtenida de internet para responder con precision en espanol.\n\n[FUENTE WEB]\n$webText\n[/FUENTE WEB]\n\nConsulta del usuario: $query"
-                streamIntoExistingMessage(outId, promptWithWeb)
-            }
-        }
-    }
-
-    private fun dispatchToModel(displayUserText: String, modelPrompt: String) {
+    private fun runManualWeb(ctx: Context, query: String) {
         if (_uiState.value.activeModel == null) {
-            appendSystemMessage("Monta un modelo .pak o .gguf primero (o usa /web y /sh desde herramientas).")
-            return
-        }
-        val userMsg = ChatMessage(id = nextId++, isUser = true, content = displayUserText)
-        val asstId = nextId++
-        val asstMsg = ChatMessage(id = asstId, isUser = false, isStreaming = true)
-        appendMessages(listOf(userMsg, asstMsg))
-        streamIntoExistingMessage(asstId, modelPrompt)
-    }
-
-    private fun streamIntoExistingMessage(asstId: Long, modelPrompt: String) {
-        val eng = engineOrNull() ?: return
-        _uiState.update {
-            it.copy(isGenerating = true, engineState = EngineState.GENERATING)
-        }
-        service?.acquireWakeLock()
-        service?.touchActivity("Generando...")
-
-        val thinkBuf = StringBuilder()
-        val contentBuf = StringBuilder()
-        val bufLock = Any()
-        var dirty = false
-
-        fun flushBuffers() {
-            val tDelta: String
-            val cDelta: String
-            synchronized(bufLock) {
-                if (!dirty) return
-                tDelta = thinkBuf.toString()
-                cDelta = contentBuf.toString()
-                thinkBuf.setLength(0)
-                contentBuf.setLength(0)
-                dirty = false
-            }
-            if (tDelta.isNotEmpty() || cDelta.isNotEmpty()) {
-                updateMessage(asstId) { m ->
-                    m.copy(
-                        thinking = if (tDelta.isNotEmpty()) m.thinking + tDelta else m.thinking,
-                        content = if (cDelta.isNotEmpty()) m.content + cDelta else m.content,
-                    )
-                }
-            }
-        }
-
-        uiFlushJob?.cancel()
-        uiFlushJob = viewModelScope.launch {
-            while (isActive) {
-                delay(33L)
-                flushBuffers()
-            }
-        }
-
-        generationJob?.cancel()
-        generationJob = viewModelScope.launch {
-            try {
-                eng.generateStream(modelPrompt).collect { ev ->
-                    when (ev) {
-                        is StreamEvent.Thinking -> synchronized(bufLock) {
-                            thinkBuf.append(ev.delta)
-                            dirty = true
-                        }
-                        is StreamEvent.Content -> synchronized(bufLock) {
-                            contentBuf.append(ev.delta)
-                            dirty = true
-                        }
-                        is StreamEvent.Complete -> {
-                            flushBuffers()
-                            uiFlushJob?.cancel()
-                            val cacheInfo = if (ev.cachedTokens > 0) " (${ev.cachedTokens} KV)" else ""
-                            val dev = if (ev.usedGpu) "GPU" else "CPU"
-                            val st = if (ev.cancelled) {
-                                "Detenido · $dev · %.1fs · %d tok".format(ev.totalMs / 1000.0, ev.generatedTokens)
-                            } else {
-                                "$dev · %.1fs · ttft %.1fs · %d in$cacheInfo / %d out · %.1f tok/s".format(
-                                    ev.totalMs / 1000.0,
-                                    ev.ttftMs / 1000.0,
-                                    ev.promptTokens,
-                                    ev.generatedTokens,
-                                    ev.tokensPerSec
-                                )
-                            }
-                            updateMessage(asstId) { m -> m.copy(stats = st, isStreaming = false) }
-                            service?.releaseWakeLock()
-                            service?.touchActivity("Activo · ${_uiState.value.activeModel?.displayName ?: "-"}")
-                            _uiState.update {
-                                it.copy(isGenerating = false, engineState = eng.getState())
-                            }
-                            persistCurrentChat()
-                            refreshSystemStatus()
-                            if (_uiState.value.autoTtsEnabled && !ev.cancelled) {
-                                val finalTxt = _uiState.value.messages.firstOrNull { it.id == asstId }?.content.orEmpty()
-                                if (finalTxt.isNotBlank()) speakText(finalTxt)
-                            }
-                        }
-                        is StreamEvent.Error -> {
-                            flushBuffers()
-                            uiFlushJob?.cancel()
-                            service?.releaseWakeLock()
-                            updateMessage(asstId) { m ->
-                                m.copy(content = "Error: ${ev.message}", isStreaming = false)
-                            }
-                            _uiState.update {
-                                it.copy(isGenerating = false, engineState = eng.getState())
-                            }
-                        }
+            val userMsg = ChatMessage(id = EngineHolder.nextMsgId(), isUser = true, content = "/web $query", retryPrompt = "/web $query")
+            val outId = EngineHolder.nextMsgId()
+            val pending = ChatMessage(id = outId, isUser = false, agentRole = "Web", content = "Consultando `$query`...", isStreaming = true)
+            EngineHolder.messagesFlow.update { it + userMsg + pending }
+            EngineHolder.engineScope.launch {
+                val webText = WebTool.fetchOrSearch(query)
+                EngineHolder.messagesFlow.update { list ->
+                    list.map {
+                        if (it.id == outId) it.copy(
+                            content = "### Resultado Web\n$webText",
+                            stats = "Web · sin modelo activo",
+                            isStreaming = false,
+                        ) else it
                     }
                 }
-            } finally {
-                uiFlushJob?.cancel()
-                flushBuffers()
-                service?.releaseWakeLock()
+            }
+        } else {
+            EngineHolder.engineScope.launch {
+                val webText = WebTool.fetchOrSearch(query)
+                val prompt = "Usa esta información web para responder en español:\n\n[WEB]\n$webText\n[/WEB]\n\nConsulta: $query"
+                EngineHolder.runPromptInBackground(
+                    context = ctx,
+                    displayUserText = "/web $query",
+                    modelPrompt = prompt,
+                    retryPayload = "/web $query",
+                    shellEnabled = _uiState.value.shellEnabled,
+                    webEnabled = _uiState.value.webEnabled,
+                    onFinishedSpeak = { finalTxt ->
+                        if (_uiState.value.autoTtsEnabled) speakText(finalTxt)
+                    },
+                )
             }
         }
     }
@@ -664,26 +631,11 @@ class ChatViewModel : ViewModel() {
             }
         }
         EngineHolder.messagesFlow.value = emptyList()
-        _uiState.update { it.copy(messages = emptyList(), pendingAttachments = emptyList()) }
+        _uiState.update { it.copy(pendingAttachments = emptyList()) }
     }
 
     fun stopGeneration() {
-        engineOrNull()?.cancel()
-        generationJob?.cancel()
-        uiFlushJob?.cancel()
-        service?.releaseWakeLock()
-        _uiState.update { st ->
-            val updated = st.messages.map { m ->
-                if (m.isStreaming) m.copy(isStreaming = false, stats = m.stats.ifEmpty { "Detenido" }) else m
-            }
-            EngineHolder.messagesFlow.value = updated
-            st.copy(
-                isGenerating = false,
-                engineState = engineOrNull()?.getState() ?: EngineState.COLD_UNLOADED,
-                messages = updated,
-            )
-        }
-        persistCurrentChat()
+        EngineHolder.stopGeneration(appContext)
     }
 
     fun idleSleep() {
@@ -691,14 +643,8 @@ class ChatViewModel : ViewModel() {
         viewModelScope.launch(Dispatchers.IO) {
             engineOrNull()?.sleepIdle()
             service?.updateNotification("Reposo corto · Nivel 1")
-            val banner = "Nivel 1 (KV liberado, mmap Asset listo)"
-            EngineHolder.statusBannerFlow.value = banner
-            _uiState.update {
-                it.copy(
-                    engineState = EngineState.IDLE_SLEEPING,
-                    statusBanner = banner
-                )
-            }
+            EngineHolder.engineStateFlow.value = EngineState.IDLE_SLEEPING
+            EngineHolder.statusBannerFlow.value = "Nivel 1 (KV y Page Cache liberados)"
             refreshSystemStatus()
         }
     }
@@ -709,35 +655,10 @@ class ChatViewModel : ViewModel() {
         viewModelScope.launch(Dispatchers.IO) {
             engineOrNull()?.unloadCold()
             service?.updateNotification("Descargado en frío · Nivel 2")
-            val banner = "Modelo descargado (Nivel 2 · Frío)"
             EngineHolder.activeModelFlow.value = null
-            EngineHolder.statusBannerFlow.value = banner
-            _uiState.update {
-                it.copy(
-                    activeModel = null,
-                    engineState = EngineState.COLD_UNLOADED,
-                    statusBanner = banner
-                )
-            }
+            EngineHolder.engineStateFlow.value = EngineState.COLD_UNLOADED
+            EngineHolder.statusBannerFlow.value = "Modelo descargado (Nivel 2 · Frío)"
             refreshSystemStatus()
-        }
-    }
-
-    private fun setStatus(text: String) {
-        EngineHolder.statusBannerFlow.value = text
-        _uiState.update { it.copy(statusBanner = text) }
-    }
-
-    private fun appendSystemMessage(text: String) {
-        val msg = ChatMessage(id = nextId++, isUser = false, content = text)
-        appendMessages(listOf(msg))
-    }
-
-    private fun appendMessages(newMsgs: List<ChatMessage>) {
-        _uiState.update { st ->
-            val updated = st.messages + newMsgs
-            EngineHolder.messagesFlow.value = updated
-            st.copy(messages = updated)
         }
     }
 
@@ -752,15 +673,8 @@ class ChatViewModel : ViewModel() {
         }
     }
 
-    private fun updateMessage(id: Long, transform: (ChatMessage) -> ChatMessage) {
-        _uiState.update { st ->
-            val updated = st.messages.map { if (it.id == id) transform(it) else it }
-            EngineHolder.messagesFlow.value = updated
-            st.copy(messages = updated)
-        }
-    }
-
     override fun onCleared() {
+        telemetryJob?.cancel()
         voiceManager?.shutdown()
         voiceManager = null
         super.onCleared()
@@ -771,12 +685,13 @@ class ChatViewModel : ViewModel() {
         val webEnabled: Boolean,
         val shellEnabled: Boolean,
         val autoTts: Boolean,
-        val useVulkan: Boolean,
+        val gpuProfile: GpuProfile,
+        val agentMode: AgentMode,
         val gpuCrashReverted: Boolean,
         val localAdb: Boolean,
         val topology: String,
         val state: EngineState,
-        val ramSummary: String,
+        val telemetry: SystemTelemetry,
         val batteryUnrestricted: Boolean,
         val packs: List<LocalAssetPack>,
         val dirPath: String,

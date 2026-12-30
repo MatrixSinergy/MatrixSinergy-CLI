@@ -42,6 +42,7 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.Groups
 import androidx.compose.material.icons.outlined.Inventory2
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.KeyboardArrowUp
@@ -52,8 +53,8 @@ import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.Psychology
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.Stop
-import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -101,9 +102,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.matrixsinergy.app.engine.AgentMode
 import com.matrixsinergy.app.engine.AttachmentItem
 import com.matrixsinergy.app.engine.EngineSettings
 import com.matrixsinergy.app.engine.EngineState
+import com.matrixsinergy.app.engine.GpuProfile
 import com.matrixsinergy.app.engine.PerfPreset
 import com.matrixsinergy.app.storage.AppThemeMode
 import com.matrixsinergy.app.storage.LocalAssetPack
@@ -130,10 +133,10 @@ fun ChatScreen(
     var showEngineSettings by remember { mutableStateOf(false) }
     var showAppSettings by remember { mutableStateOf(false) }
     var showAssetsSheet by remember { mutableStateOf(false) }
+    var monitorExpanded by remember { mutableStateOf(false) }
 
     val listState = rememberLazyListState()
 
-    // Scroll inteligente (no secuestra al usuario si sube a leer mientras el modelo escribe)
     val isAtBottom by remember {
         derivedStateOf {
             val info = listState.layoutInfo
@@ -182,6 +185,14 @@ fun ChatScreen(
                     scope.launch { drawerState.close() }
                     showAppSettings = true
                 },
+                onToggleAgentMode = {
+                    val next = if (ui.settings.agentMode == AgentMode.SINGLE) {
+                        AgentMode.MULTI_AGENT
+                    } else {
+                        AgentMode.SINGLE
+                    }
+                    vm.setAgentMode(next)
+                },
                 onIdleSleep = {
                     vm.idleSleep()
                     scope.launch { drawerState.close() }
@@ -199,12 +210,27 @@ fun ChatScreen(
                 .background(pal.bg),
             containerColor = pal.bg,
             topBar = {
-                TopHeaderBar(
-                    ui = ui,
-                    onOpenDrawer = { scope.launch { drawerState.open() } },
-                    onOpenAssets = { showAssetsSheet = true },
-                    onOpenEngineSettings = { showEngineSettings = true },
-                )
+                Column {
+                    TopHeaderBar(
+                        ui = ui,
+                        onOpenDrawer = { scope.launch { drawerState.open() } },
+                        onOpenAssets = { showAssetsSheet = true },
+                        onOpenEngineSettings = { showEngineSettings = true },
+                    )
+                    TelemetryStrip(
+                        ui = ui,
+                        expanded = monitorExpanded,
+                        onToggleExpand = { monitorExpanded = !monitorExpanded },
+                        onToggleAgentMode = {
+                            val next = if (ui.settings.agentMode == AgentMode.SINGLE) {
+                                AgentMode.MULTI_AGENT
+                            } else {
+                                AgentMode.SINGLE
+                            }
+                            vm.setAgentMode(next)
+                        },
+                    )
+                }
             },
             bottomBar = {
                 InputDock(
@@ -254,9 +280,7 @@ fun ChatScreen(
                             ui = ui,
                             onPickModel = onPickModel,
                             onOpenAssets = { showAssetsSheet = true },
-                            onQuickPrompt = { prompt ->
-                                input = prompt
-                            },
+                            onQuickPrompt = { prompt -> input = prompt },
                             modifier = Modifier.weight(1f),
                         )
                     } else {
@@ -271,14 +295,15 @@ fun ChatScreen(
                             items(ui.messages, key = { it.id }) { msg ->
                                 EdgeGalleryMessageItem(
                                     msg = msg,
+                                    canRetry = !ui.isGenerating && !ui.isLoadingModel,
                                     onSpeak = { vm.speakText(msg.content) },
+                                    onRetry = { prompt -> vm.retryPrompt(prompt) },
                                 )
                             }
                         }
                     }
                 }
 
-                // Boton flotante para volver abajo cuando el usuario subio a leer
                 AnimatedVisibility(
                     visible = !isAtBottom && ui.messages.isNotEmpty(),
                     enter = fadeIn(),
@@ -299,10 +324,7 @@ fun ChatScreen(
                         containerColor = pal.card,
                         contentColor = pal.accent,
                     ) {
-                        Icon(
-                            Icons.Outlined.KeyboardArrowDown,
-                            contentDescription = "Ir al final",
-                        )
+                        Icon(Icons.Outlined.KeyboardArrowDown, contentDescription = "Ir al final")
                     }
                 }
             }
@@ -317,7 +339,8 @@ fun ChatScreen(
             EngineSettingsSheet(
                 ui = ui,
                 onSelectPreset = { vm.selectPreset(it) },
-                onToggleVulkan = { vm.setUseVulkan(it) },
+                onSelectGpuProfile = { vm.setGpuProfile(it) },
+                onSelectAgentMode = { vm.setAgentMode(it) },
                 onUpdateSettings = { vm.updateSettings(it) },
                 onReloadModel = {
                     showEngineSettings = false
@@ -372,6 +395,125 @@ fun ChatScreen(
 }
 
 @Composable
+private fun TelemetryStrip(
+    ui: ChatUiState,
+    expanded: Boolean,
+    onToggleExpand: () -> Unit,
+    onToggleAgentMode: () -> Unit,
+) {
+    val pal = LocalMatrixPalette.current
+    val tel = ui.telemetry
+    val modelMb = (ui.activeModel?.sizeBytes ?: 0L) / (1024L * 1024L)
+    val accel = when {
+        ui.activeModel == null -> "Sin modelo"
+        ui.activeModel.gpuLayers > 0 -> "GPU ${ui.activeModel.gpuLayers}L"
+        else -> "CPU ${tel.cpuCores}c"
+    }
+    val isMulti = ui.settings.agentMode == AgentMode.MULTI_AGENT
+
+    Surface(
+        color = pal.surface,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onToggleExpand() }
+                    .padding(horizontal = 12.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(
+                        Icons.Outlined.Speed,
+                        contentDescription = null,
+                        tint = pal.accent,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        text = "RAM ${tel.appAnonMb}MB anon · ${tel.sysAvailMb}/${tel.sysTotalMb}MB libre · $accel",
+                        color = pal.muted,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                Spacer(Modifier.width(6.dp))
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (isMulti) pal.accent.copy(alpha = 0.2f) else pal.card,
+                    border = BorderStroke(1.dp, if (isMulti) pal.accent else pal.border),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { onToggleAgentMode() },
+                ) {
+                    Text(
+                        text = if (isMulti) "Multi 3x" else "1 Agente",
+                        color = if (isMulti) pal.accent else pal.muted,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                    )
+                }
+            }
+
+            AnimatedVisibility(visible = expanded) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(pal.card)
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = "MONITOR HARDWARE Y ASSET ZERO-COPY",
+                        color = pal.accent,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = "Proceso: RSS ${tel.appRssMb} MB (Anon ${tel.appAnonMb} MB · PageCache ${tel.appFileMb} MB · Swap ${tel.appSwapMb} MB)",
+                        color = pal.text,
+                        fontSize = 11.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                    if (modelMb > 0) {
+                        val savedMb = (modelMb - tel.appAnonMb).coerceAtLeast(0L)
+                        Text(
+                            text = "Modelo en disco: $modelMb MB · Ahorro RAM Anon Zero-Copy: ~$savedMb MB",
+                            color = pal.accent,
+                            fontSize = 11.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+                    Text(
+                        text = "${tel.androidVersion} · ${ui.topology}",
+                        color = pal.muted,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                    if (ui.activeModel != null && !ui.activeModel.isDirectAsset) {
+                        Text(
+                            text = "Tip: este modelo está montado vía SAF/FUSE. Usa 'Modelos → Crear .pak 4KB' para almacenamiento directo sin FUSE (más fluido en 3–4 GB RAM).",
+                            color = pal.amber,
+                            fontSize = 11.sp,
+                        )
+                    }
+                }
+            }
+            HorizontalDivider(color = pal.border.copy(alpha = 0.5f))
+        }
+    }
+}
+
+@Composable
 private fun TopHeaderBar(
     ui: ChatUiState,
     onOpenDrawer: () -> Unit,
@@ -392,77 +534,74 @@ private fun TopHeaderBar(
             .fillMaxWidth()
             .statusBarsPadding(),
     ) {
-        Column {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                IconButton(onClick = onOpenDrawer) {
-                    Icon(Icons.Outlined.Menu, contentDescription = "Menú", tint = pal.text)
-                }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = onOpenDrawer) {
+                Icon(Icons.Outlined.Menu, contentDescription = "Menú", tint = pal.text)
+            }
 
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clickable { onOpenAssets() }
-                        .padding(horizontal = 4.dp),
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            modifier = Modifier
-                                .size(8.dp)
-                                .clip(CircleShape)
-                                .background(dotColor)
-                        )
-                        Spacer(Modifier.width(7.dp))
-                        Text(
-                            text = ui.activeModel?.displayName ?: "MatrixSinergy",
-                            color = pal.text,
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 16.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .clickable { onOpenAssets() }
+                    .padding(horizontal = 4.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(dotColor)
+                    )
+                    Spacer(Modifier.width(7.dp))
                     Text(
-                        text = ui.statusBanner,
-                        color = pal.muted,
-                        fontSize = 11.sp,
+                        text = ui.activeModel?.displayName ?: "MatrixSinergy",
+                        color = pal.text,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 15.5.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
+                Text(
+                    text = ui.statusBanner,
+                    color = pal.muted,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
 
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = pal.card,
-                    border = BorderStroke(1.dp, pal.border),
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable { onOpenAssets() },
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = pal.card,
+                border = BorderStroke(1.dp, pal.border),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable { onOpenAssets() },
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(
-                            Icons.Outlined.Inventory2,
-                            contentDescription = null,
-                            tint = pal.accent,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Spacer(Modifier.width(5.dp))
-                        Text("Modelos", color = pal.text, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                    }
-                }
-
-                IconButton(onClick = onOpenEngineSettings) {
-                    Icon(Icons.Outlined.Tune, contentDescription = "Ajustes del motor", tint = pal.text)
+                    Icon(
+                        Icons.Outlined.Inventory2,
+                        contentDescription = null,
+                        tint = pal.accent,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text("Modelos", color = pal.text, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                 }
             }
-            HorizontalDivider(color = pal.border.copy(alpha = 0.6f))
+
+            IconButton(onClick = onOpenEngineSettings) {
+                Icon(Icons.Outlined.Tune, contentDescription = "Ajustes del motor", tint = pal.text)
+            }
         }
     }
 }
@@ -475,6 +614,7 @@ private fun AppNavigationDrawer(
     onOpenAssets: () -> Unit,
     onOpenEngineSettings: () -> Unit,
     onOpenAppSettings: () -> Unit,
+    onToggleAgentMode: () -> Unit,
     onIdleSleep: () -> Unit,
     onColdSleep: () -> Unit,
 ) {
@@ -507,19 +647,17 @@ private fun AppNavigationDrawer(
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
             )
             Text(
-                text = "v0.5.0 · Asset Zero-Copy",
+                text = "v0.6.0 · Asset Zero-Copy · Multi-Agente",
                 color = pal.accent,
                 fontSize = 12.sp,
                 modifier = Modifier.padding(horizontal = 12.dp),
             )
-            if (ui.ramSummary.isNotEmpty()) {
-                Text(
-                    text = ui.ramSummary,
-                    color = pal.muted,
-                    fontSize = 11.sp,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
-                )
-            }
+            Text(
+                text = "RAM App: ${ui.telemetry.appAnonMb} MB anon · Libre: ${ui.telemetry.sysAvailMb}/${ui.telemetry.sysTotalMb} MB",
+                color = pal.muted,
+                fontSize = 11.sp,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
+            )
 
             Spacer(Modifier.height(8.dp))
             HorizontalDivider(color = pal.border)
@@ -530,6 +668,16 @@ private fun AppNavigationDrawer(
                 icon = { Icon(Icons.Outlined.Add, contentDescription = null) },
                 selected = false,
                 onClick = onNewChat,
+                colors = itemColors,
+            )
+            NavigationDrawerItem(
+                label = {
+                    val m = ui.settings.agentMode
+                    Text("Modo: ${m.title}")
+                },
+                icon = { Icon(Icons.Outlined.Groups, contentDescription = null) },
+                selected = false,
+                onClick = onToggleAgentMode,
                 colors = itemColors,
             )
             NavigationDrawerItem(
@@ -633,15 +781,6 @@ private fun AppNavigationDrawer(
                     }
                 }
             }
-
-            Spacer(Modifier.height(12.dp))
-            Text(
-                text = ui.topology,
-                color = pal.muted,
-                fontSize = 10.sp,
-                fontFamily = FontFamily.Monospace,
-                modifier = Modifier.padding(horizontal = 12.dp),
-            )
         }
     }
 }
@@ -649,7 +788,9 @@ private fun AppNavigationDrawer(
 @Composable
 private fun EdgeGalleryMessageItem(
     msg: ChatMessage,
+    canRetry: Boolean,
     onSpeak: () -> Unit,
+    onRetry: (String) -> Unit,
 ) {
     val pal = LocalMatrixPalette.current
     val clipboard = LocalClipboardManager.current
@@ -658,7 +799,21 @@ private fun EdgeGalleryMessageItem(
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (canRetry && !msg.retryPrompt.isNullOrBlank()) {
+                IconButton(
+                    onClick = { onRetry(msg.retryPrompt) },
+                    modifier = Modifier.size(30.dp),
+                ) {
+                    Icon(
+                        Icons.Outlined.Refresh,
+                        contentDescription = "Reintentar prompt",
+                        tint = pal.muted,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
             Surface(
                 shape = RoundedCornerShape(20.dp, 20.dp, 6.dp, 20.dp),
                 color = pal.userBubble,
@@ -675,7 +830,6 @@ private fun EdgeGalleryMessageItem(
             }
         }
     } else {
-        // Estilo Edge Gallery: respuesta abierta, fluida y sin cajones rigidos
         var thinkExpanded by remember(msg.id) { mutableStateOf(false) }
 
         Column(
@@ -687,7 +841,10 @@ private fun EdgeGalleryMessageItem(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f),
+                ) {
                     Icon(
                         Icons.Outlined.AutoAwesome,
                         contentDescription = null,
@@ -696,11 +853,31 @@ private fun EdgeGalleryMessageItem(
                     )
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        text = if (msg.isStreaming) "MatrixSinergy · escribiendo..." else "MatrixSinergy",
+                        text = msg.agentRole,
                         color = pal.accent,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
+                    if (msg.isStreaming && msg.liveProgress.isNotEmpty()) {
+                        Spacer(Modifier.width(8.dp))
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = pal.amber.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, pal.amber.copy(alpha = 0.4f)),
+                        ) {
+                            Text(
+                                text = msg.liveProgress,
+                                color = pal.amber,
+                                fontSize = 10.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
                 }
 
                 if (!msg.isStreaming && msg.content.isNotBlank()) {
@@ -755,7 +932,7 @@ private fun EdgeGalleryMessageItem(
                                 )
                                 Spacer(Modifier.width(6.dp))
                                 Text(
-                                    text = if (msg.isStreaming && msg.content.isEmpty()) "Razonando..." else "Proceso de razonamiento",
+                                    text = if (msg.isStreaming && msg.content.isEmpty()) "Razonando en vivo..." else "Proceso de razonamiento",
                                     color = pal.amber,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Medium,
@@ -784,7 +961,25 @@ private fun EdgeGalleryMessageItem(
             if (msg.content.isNotEmpty()) {
                 MarkdownText(markdown = msg.content)
             } else if (msg.isStreaming && msg.thinking.isEmpty()) {
-                Text("...", color = pal.muted, fontSize = 15.sp)
+                Text(
+                    text = msg.liveProgress.ifEmpty { "Preparando tokens..." },
+                    color = pal.muted,
+                    fontSize = 13.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+
+            if (msg.failed && canRetry && !msg.retryPrompt.isNullOrBlank()) {
+                OutlinedButton(
+                    onClick = { onRetry(msg.retryPrompt) },
+                    border = BorderStroke(1.dp, pal.accent),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                ) {
+                    Icon(Icons.Outlined.Refresh, contentDescription = null, tint = pal.accent, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("Reintentar prompt", color = pal.accent, fontSize = 12.sp)
+                }
             }
 
             if (msg.stats.isNotEmpty()) {
@@ -812,7 +1007,7 @@ private fun EmptyGalleryState(
         modifier = modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 28.dp),
+            .padding(horizontal = 20.dp, vertical = 24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
@@ -820,13 +1015,13 @@ private fun EmptyGalleryState(
             Icons.Outlined.AutoAwesome,
             contentDescription = null,
             tint = pal.accent,
-            modifier = Modifier.size(40.dp),
+            modifier = Modifier.size(38.dp),
         )
         Spacer(Modifier.height(10.dp))
         Text(
             text = if (ui.activeModel != null) ui.activeModel.displayName else "MatrixSinergy Asset Engine",
             color = pal.text,
-            fontSize = 20.sp,
+            fontSize = 19.sp,
             fontWeight = FontWeight.Bold,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
@@ -834,9 +1029,9 @@ private fun EmptyGalleryState(
         Spacer(Modifier.height(6.dp))
         Text(
             text = if (ui.activeModel != null) {
-                "Listo en Zero-Copy (${if (ui.activeModel.usedGpu) "GPU Vulkan" else "CPU ARM64"} · ctx ${ui.activeModel.nCtx}). Escribe, dicta por voz, adjunta archivos o usa /web y /sh."
+                "Activo en Zero-Copy (${if (ui.activeModel.gpuLayers > 0) "GPU ${ui.activeModel.gpuLayers}L" else "CPU ARM64"} · ctx ${ui.activeModel.nCtx}). El modelo puede ejecutar Shell y Web de forma autónoma y sigue generando en segundo plano si sales de la app."
             } else {
-                "Monta cualquier modelo .pak (4KB) o .gguf directamente desde almacenamiento con mínimo consumo de RAM."
+                "Monta cualquier modelo .pak (4KB) o .gguf con Zero-Copy. Toca la barra superior de RAM para ver el monitor en vivo."
             },
             color = pal.muted,
             fontSize = 13.sp,
@@ -885,9 +1080,9 @@ private fun EmptyGalleryState(
             }
         } else {
             val suggestions = listOf(
-                "Explícame un concepto complejo de forma simple",
-                "/web noticias de inteligencia artificial hoy",
-                "/sh uname -a && free -m",
+                "Revisa el sistema de este Android usando la terminal y dime arquitectura y memoria libre",
+                "Busca en internet las últimas novedades sobre modelos GGUF y resúmelas",
+                "Diseña un script Python rápido y verifícalo paso a paso",
             )
             Column(
                 modifier = Modifier.fillMaxWidth(),
@@ -1027,7 +1222,7 @@ private fun InputDock(
                     modifier = Modifier.weight(1f),
                     placeholder = {
                         Text(
-                            "Mensaje, /web o /sh...",
+                            "Pide algo al modelo...",
                             color = pal.muted,
                             fontSize = 14.sp,
                             maxLines = 1,
@@ -1172,7 +1367,8 @@ private fun ProgressCard(
 private fun EngineSettingsSheet(
     ui: ChatUiState,
     onSelectPreset: (PerfPreset) -> Unit,
-    onToggleVulkan: (Boolean) -> Unit,
+    onSelectGpuProfile: (GpuProfile) -> Unit,
+    onSelectAgentMode: (AgentMode) -> Unit,
     onUpdateSettings: ((EngineSettings) -> EngineSettings) -> Unit,
     onReloadModel: () -> Unit,
     onClose: () -> Unit,
@@ -1191,10 +1387,35 @@ private fun EngineSettingsSheet(
     ) {
         Text("Ajustes del Motor Asset", color = pal.text, fontSize = 18.sp, fontWeight = FontWeight.Bold)
         Text(
-            text = "Solo opciones 100% compatibles con Zero-Copy (--no-repack, KV q4_0, Flash-Attn, KV unificado).",
+            text = "Zero-Copy Asset (--no-repack, KV q4_0, Flash-Attn, KV unificado, POSIX_FADV_RANDOM).",
             color = pal.muted,
             fontSize = 12.sp,
         )
+
+        // Modo Multi-Agente
+        Text("Orquestación de Agentes (misma RAM Zero-Copy)", color = pal.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            AgentMode.entries.forEach { mode ->
+                val selected = s.agentMode == mode
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (selected) pal.accent.copy(alpha = 0.2f) else pal.card,
+                    border = BorderStroke(1.dp, if (selected) pal.accent else pal.border),
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { onSelectAgentMode(mode) },
+                ) {
+                    Column(modifier = Modifier.padding(10.dp)) {
+                        Text(mode.title, color = if (selected) pal.accent else pal.text, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        Text(mode.subtitle, color = pal.muted, fontSize = 10.5.sp)
+                    }
+                }
+            }
+        }
 
         // Ventana de contexto 2K..32K
         Text("Ventana de contexto (limitada al máximo del modelo)", color = pal.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
@@ -1222,42 +1443,34 @@ private fun EngineSettingsSheet(
             }
         }
 
-        // Selector CPU vs GPU Vulkan
-        Surface(
-            shape = RoundedCornerShape(12.dp),
-            color = pal.card,
-            border = BorderStroke(1.dp, pal.border),
-            modifier = Modifier.fillMaxWidth(),
+        // Perfil GPU Vulkan Híbrido (evita congelar Android en TB321FU)
+        Text("Aceleración CPU / GPU Vulkan (Híbrido recomendado)", color = pal.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-                    Text("Aceleración GPU (Vulkan)", color = pal.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                    Text(
-                        text = if (s.useVulkan) {
-                            "Activado: descarga capas a GPU Vulkan con protección anti-crash automática."
-                        } else {
-                            "CPU ARM64 optimizado (recomendado en Mali / 4 GB RAM)."
-                        },
-                        color = pal.muted,
-                        fontSize = 11.5.sp,
-                    )
+            GpuProfile.entries.forEach { prof ->
+                val selected = s.gpuProfile == prof
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (selected) pal.accent.copy(alpha = 0.2f) else pal.card,
+                    border = BorderStroke(1.dp, if (selected) pal.accent else pal.border),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { onSelectGpuProfile(prof) },
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                        Text(prof.title, color = if (selected) pal.accent else pal.text, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                        Text(prof.subtitle, color = pal.muted, fontSize = 10.sp)
+                    }
                 }
-                Switch(
-                    checked = s.useVulkan,
-                    onCheckedChange = onToggleVulkan,
-                    colors = SwitchDefaults.colors(checkedTrackColor = pal.accentStrong),
-                )
             }
         }
 
         if (ui.activeModel != null) {
-            val needsReload = ui.activeModel.nCtx != s.nCtx || ui.activeModel.usedGpu != s.useVulkan
+            val needsReload = ui.activeModel.nCtx != s.nCtx || ui.activeModel.gpuLayers != s.gpuProfile.layers
             if (needsReload) {
                 Button(
                     onClick = onReloadModel,
@@ -1272,7 +1485,6 @@ private fun EngineSettingsSheet(
             }
         }
 
-        // Razonamiento (Thinking)
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -1289,7 +1501,6 @@ private fun EngineSettingsSheet(
             )
         }
 
-        // Sliders de muestreo
         SettingSlider(
             label = "Temperatura",
             valueText = "%.2f".format(s.temperature),
@@ -1370,7 +1581,6 @@ private fun AppSettingsSheet(
     ) {
         Text("Ajustes de la App y Herramientas", color = pal.text, fontSize = 18.sp, fontWeight = FontWeight.Bold)
 
-        // Selector de Tema (3 temas reales)
         Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.Outlined.Palette, contentDescription = null, tint = pal.accent, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(6.dp))
@@ -1404,29 +1614,27 @@ private fun AppSettingsSheet(
 
         HorizontalDivider(color = pal.border)
 
-        // Herramientas
         ToggleRow(
-            title = "Acceso Web (/web)",
-            subtitle = "Permite buscar en internet o leer URLs directamente en el chat",
-            checked = ui.webEnabled,
-            onCheckedChange = onToggleWeb,
-        )
-        ToggleRow(
-            title = "Shell Local Android (/sh)",
-            subtitle = if (ui.localAdbAvailable) "Ejecuta comandos /system/bin/sh (ADB local detectado)" else "Ejecuta comandos de diagnóstico en /system/bin/sh",
+            title = "Shell Autónomo del Modelo",
+            subtitle = "El modelo puede ejecutar comandos en /system/bin/sh y analizar su salida (igual que Termux)",
             checked = ui.shellEnabled,
             onCheckedChange = onToggleShell,
         )
         ToggleRow(
+            title = "Acceso Web Autónomo del Modelo",
+            subtitle = "El modelo puede buscar en internet o leer URLs cuando necesite datos actuales",
+            checked = ui.webEnabled,
+            onCheckedChange = onToggleWeb,
+        )
+        ToggleRow(
             title = "Lectura automática por voz (TTS)",
-            subtitle = "Lee en voz alta cada respuesta al terminar de generarse",
+            subtitle = "Lee en voz alta la respuesta final al terminar",
             checked = ui.autoTtsEnabled,
             onCheckedChange = onToggleAutoTts,
         )
 
         HorizontalDivider(color = pal.border)
 
-        // Supervivencia en segundo plano
         Surface(
             shape = RoundedCornerShape(12.dp),
             color = pal.card,
@@ -1434,12 +1642,12 @@ private fun AppSettingsSheet(
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("Supervivencia en segundo plano", color = pal.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Text("Procesamiento en segundo plano", color = pal.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                 Text(
                     text = if (ui.batteryUnrestricted) {
-                        "Batería sin restricciones activa: el chat y el modelo se mantienen vivos mientras navegas en otras apps."
+                        "Batería sin restricciones activa: el modelo sigue generando en segundo plano incluso al cambiar de app."
                     } else {
-                        "Recomendado: desactiva el ahorro de batería para evitar que Android cierre el modelo al cambiar de app."
+                        "Recomendado: desactiva el ahorro de batería para que Android no pause el CPU cuando salgas de la app."
                     },
                     color = pal.muted,
                     fontSize = 12.sp,
@@ -1482,7 +1690,7 @@ private fun AssetsSheet(
     ) {
         Text("Modelos y Asset Packs (.pak 4KB)", color = pal.text, fontSize = 18.sp, fontWeight = FontWeight.Bold)
         Text(
-            text = "Carpeta local: ${ui.assetPackDirPath}",
+            text = "Carpeta directa (sin FUSE): ${ui.assetPackDirPath}",
             color = pal.muted,
             fontSize = 11.sp,
             fontFamily = FontFamily.Monospace,
@@ -1512,7 +1720,7 @@ private fun AssetsSheet(
 
         if (ui.assetPacks.isEmpty()) {
             Text(
-                text = "Aún no hay Asset Packs creados en esta carpeta. Pulsa 'Crear .pak 4KB' para empaquetar un GGUF o 'Abrir .pak/.gguf' para montar directo.",
+                text = "Aún no hay Asset Packs creados en esta carpeta. En Android 11+ o equipos de 3–4 GB RAM, 'Crear .pak 4KB' evita la capa FUSE y acelera el mmap Zero-Copy.",
                 color = pal.muted,
                 fontSize = 12.5.sp,
             )
@@ -1543,7 +1751,7 @@ private fun AssetsSheet(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                text = "$mb MB · Asset Pack 4KB Zero-Copy",
+                                text = "$mb MB · Asset Pack 4KB Directo",
                                 color = pal.muted,
                                 fontSize = 11.sp,
                             )

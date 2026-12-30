@@ -64,6 +64,7 @@ class NativeEngine {
     interface NativeStreamCallback {
         fun onThinkingBytes(delta: ByteArray)
         fun onContentBytes(delta: ByteArray)
+        fun onProgress(stage: Int, done: Int, total: Int, tps: Double)
         fun onComplete(
             ttftMs: Double,
             totalMs: Double,
@@ -86,7 +87,7 @@ class NativeEngine {
         nBatch: Int,
         nUbatch: Int,
         threadsOverride: Int,
-        useVulkan: Boolean,
+        gpuLayers: Int,
         enableThinking: Boolean,
         kvType: String,
         temperature: Float,
@@ -134,12 +135,10 @@ class NativeEngine {
     }
 
     fun hasGpuBackend(): Boolean = nativeHasGpu()
-
     fun getTopologySummary(): String = nativeGetTopology()
-
     fun getState(): EngineState = EngineState.fromCode(nativeGetState())
 
-    fun updateRuntimeConfig(s: EngineSettings) {
+    fun updateRuntimeConfig(s: EngineSettings, systemPromptOverride: String? = null) {
         nativeUpdateRuntimeConfig(
             temperature = s.temperature,
             topP = s.topP,
@@ -147,7 +146,7 @@ class NativeEngine {
             repeatPenalty = s.repeatPenalty,
             maxTokens = s.maxTokens,
             enableThinking = s.enableThinking,
-            systemPrompt = s.systemPrompt,
+            systemPrompt = systemPromptOverride ?: s.systemPrompt,
         )
     }
 
@@ -160,7 +159,7 @@ class NativeEngine {
             return@withContext Result.failure(IllegalStateException("Archivo no encontrado: ${file.name}"))
         }
         val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-        loadFromPfd(pfd, Uri.fromFile(file).toString(), file.name, settings, onProgress)
+        loadFromPfd(pfd, Uri.fromFile(file).toString(), file.name, isDirect = true, settings, onProgress)
     }
 
     suspend fun loadModelFromUri(
@@ -179,13 +178,14 @@ class NativeEngine {
         } ?: return@withContext Result.failure(
             IllegalStateException("No se pudo abrir el descriptor del archivo")
         )
-        loadFromPfd(pfd, uri.toString(), displayName, settings, onProgress)
+        loadFromPfd(pfd, uri.toString(), displayName, isDirect = false, settings, onProgress)
     }
 
     private fun loadFromPfd(
         pfd: ParcelFileDescriptor,
         uriStr: String,
         displayName: String,
+        isDirect: Boolean,
         s: EngineSettings,
         onProgress: (Float, String) -> Unit,
     ): Result<ModelDescriptor> {
@@ -196,7 +196,8 @@ class NativeEngine {
             }
         }
         val ctx = appContext
-        if (s.useVulkan && ctx != null) {
+        val reqLayers = s.gpuProfile.layers
+        if (reqLayers > 0 && ctx != null) {
             AppPrefs.markGpuProbePending(ctx, true)
         }
         val raw = try {
@@ -206,7 +207,7 @@ class NativeEngine {
                 nBatch = s.nBatch,
                 nUbatch = s.nUbatch,
                 threadsOverride = s.threadsOverride,
-                useVulkan = s.useVulkan,
+                gpuLayers = reqLayers,
                 enableThinking = s.enableThinking,
                 kvType = s.kvType,
                 temperature = s.temperature,
@@ -218,7 +219,7 @@ class NativeEngine {
                 progressCb = cb,
             )
         } finally {
-            if (s.useVulkan && ctx != null) {
+            if (reqLayers > 0 && ctx != null) {
                 AppPrefs.markGpuProbePending(ctx, false)
             }
         }
@@ -229,7 +230,7 @@ class NativeEngine {
             val tensors = parts.getOrNull(2)?.toLongOrNull() ?: 0L
             val ggufV = parts.getOrNull(3)?.toIntOrNull() ?: 3
             val fmt = parts.getOrNull(4)?.toIntOrNull() ?: 1
-            val usedGpu = parts.getOrNull(5) == "1"
+            val gpuLayers = parts.getOrNull(5)?.toIntOrNull() ?: 0
             val trainCtx = parts.getOrNull(6)?.toIntOrNull() ?: s.nCtx
             val effCtx = parts.getOrNull(7)?.toIntOrNull() ?: s.nCtx
             Result.success(
@@ -241,9 +242,10 @@ class NativeEngine {
                     tensorCount = tensors,
                     ggufVersion = ggufV,
                     isPak = (fmt == 2),
+                    isDirectAsset = isDirect,
                     nCtx = effCtx,
                     trainCtx = trainCtx,
-                    usedGpu = usedGpu,
+                    gpuLayers = gpuLayers,
                 )
             )
         } else {
@@ -264,6 +266,10 @@ class NativeEngine {
             override fun onContentBytes(delta: ByteArray) {
                 val txt = contentDec.decode(delta)
                 if (txt.isNotEmpty()) trySend(StreamEvent.Content(txt))
+            }
+
+            override fun onProgress(stage: Int, done: Int, total: Int, tps: Double) {
+                trySend(StreamEvent.Progress(stage, done, total, tps))
             }
 
             override fun onComplete(

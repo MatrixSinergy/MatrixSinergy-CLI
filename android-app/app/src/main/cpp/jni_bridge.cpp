@@ -45,7 +45,7 @@ JNIEXPORT jstring JNICALL
 Java_com_matrixsinergy_app_engine_NativeEngine_nativeLoadFromFd(
         JNIEnv* env, jobject,
         jint fd, jint nCtx, jint nBatch, jint nUbatch,
-        jint threadsOverride, jboolean useVulkan, jboolean enableThinking,
+        jint threadsOverride, jint gpuLayers, jboolean enableThinking,
         jstring jKvType, jfloat temperature, jfloat topP, jint topK,
         jfloat repeatPenalty, jint maxTokens, jstring jSystemPrompt,
         jobject progressCb) {
@@ -54,7 +54,7 @@ Java_com_matrixsinergy_app_engine_NativeEngine_nativeLoadFromFd(
     cfg.n_batch = nBatch;
     cfg.n_ubatch = nUbatch;
     cfg.threads_override = threadsOverride;
-    cfg.use_vulkan = (useVulkan == JNI_TRUE);
+    cfg.gpu_layers = gpuLayers;
     cfg.enable_thinking = (enableThinking == JNI_TRUE);
     cfg.kv_type = jstrToStd(env, jKvType);
     if (cfg.kv_type.empty()) cfg.kv_type = "q4_0";
@@ -88,7 +88,7 @@ Java_com_matrixsinergy_app_engine_NativeEngine_nativeLoadFromFd(
                      "|" + std::to_string(p.tensor_count) +
                      "|" + std::to_string(p.gguf_version) +
                      "|" + std::to_string(static_cast<int>(p.format)) +
-                     "|" + (engine().isUsingGpu() ? "1" : "0") +
+                     "|" + std::to_string(engine().activeGpuLayers()) +
                      "|" + std::to_string(engine().modelTrainCtx()) +
                      "|" + std::to_string(engine().config().n_ctx);
     return env->NewStringUTF(ok.c_str());
@@ -112,6 +112,7 @@ Java_com_matrixsinergy_app_engine_NativeEngine_nativeGenerate(
     jclass cls = env->GetObjectClass(callback);
     jmethodID mThink = env->GetMethodID(cls, "onThinkingBytes", "([B)V");
     jmethodID mContent = env->GetMethodID(cls, "onContentBytes", "([B)V");
+    jmethodID mProg = env->GetMethodID(cls, "onProgress", "(IIID)V");
     jmethodID mDone = env->GetMethodID(cls, "onComplete", "(DDIIIDZZ)V");
     jmethodID mErr = env->GetMethodID(cls, "onError", "(Ljava/lang/String;)V");
 
@@ -128,6 +129,9 @@ Java_com_matrixsinergy_app_engine_NativeEngine_nativeGenerate(
     matrix::StreamCallbacks cb;
     cb.on_thinking = [&](const std::string& t) { sendBytes(mThink, t); };
     cb.on_content = [&](const std::string& c) { sendBytes(mContent, c); };
+    cb.on_progress = [&](int32_t stage, int32_t done, int32_t total, double tps) {
+        if (mProg) env->CallVoidMethod(callback, mProg, stage, done, total, tps);
+    };
     cb.on_complete = [&](const matrix::GenerationMetrics& m) {
         env->CallVoidMethod(callback, mDone,
                             m.ttft_ms, m.total_ms, m.prompt_tokens,

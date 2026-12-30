@@ -3,6 +3,13 @@ package com.matrixsinergy.app.engine
 sealed class StreamEvent {
     data class Thinking(val delta: String) : StreamEvent()
     data class Content(val delta: String) : StreamEvent()
+    // stage: 0 = prefill (prompt), 1 = generating (tokens en vivo)
+    data class Progress(
+        val stage: Int,
+        val done: Int,
+        val total: Int,
+        val tps: Double,
+    ) : StreamEvent()
     data class Complete(
         val ttftMs: Double,
         val totalMs: Double,
@@ -35,11 +42,37 @@ enum class PerfPreset(
     val nBatch: Int,
     val nUbatch: Int,
 ) {
-    CTX_2K("2K", "Ligero · 4 GB RAM", 2048, 256, 64),
+    CTX_2K("2K", "Ligero · 3-4 GB RAM", 2048, 256, 64),
     CTX_4K("4K", "Equilibrado · 6 GB RAM", 4096, 512, 128),
     CTX_8K("8K", "Amplio · Chats largos", 8192, 512, 128),
     CTX_16K("16K", "Extendido · Documentos", 16384, 512, 128),
     CTX_32K("32K", "Máximo · Depende del modelo", 32768, 512, 128),
+}
+
+enum class GpuProfile(val layers: Int, val title: String, val subtitle: String) {
+    CPU_ONLY(0, "CPU ARM64", "Estable · 0 interferencia UI"),
+    GPU_LIGHT(10, "GPU Ligero", "10 capas · Fluido con Android"),
+    GPU_MEDIUM(18, "GPU Medio", "18 capas · Híbrido equilibrado"),
+    GPU_FULL(99, "GPU Total", "Máximo Vulkan · Puede frenar UI");
+
+    companion object {
+        fun fromLayers(layers: Int): GpuProfile = when {
+            layers <= 0 -> CPU_ONLY
+            layers <= 12 -> GPU_LIGHT
+            layers <= 24 -> GPU_MEDIUM
+            else -> GPU_FULL
+        }
+    }
+}
+
+enum class AgentMode(val key: String, val title: String, val subtitle: String) {
+    SINGLE("single", "Normal", "1 agente directo"),
+    MULTI_AGENT("multi", "Multi-Agente", "Planificador → Ejecutor → Revisor (misma RAM)");
+
+    companion object {
+        fun fromKey(k: String?): AgentMode =
+            entries.firstOrNull { it.key == k } ?: SINGLE
+    }
 }
 
 data class AttachmentItem(
@@ -52,21 +85,14 @@ data class AttachmentItem(
     val extractedText: String? = null,
 )
 
-/**
- * Ajustes 100% compatibles con el sistema Asset Zero-Copy:
- * Internamente siempre aplica --no-repack, KV q4_0, flash_attn, kv_unified,
- * poll=0 y afinidad big.LITTLE.
- * El usuario puede elegir ventana de contexto (2K..32K, limitada por el modelo),
- * acelerador (CPU ARM64 optimizado o GPU Vulkan con protección anti-crash),
- * muestreo y system prompt.
- */
 data class EngineSettings(
     val preset: PerfPreset = PerfPreset.CTX_4K,
     val nCtx: Int = 4096,
     val nBatch: Int = 512,
     val nUbatch: Int = 128,
     val threadsOverride: Int = 0,
-    val useVulkan: Boolean = false,
+    val gpuProfile: GpuProfile = GpuProfile.CPU_ONLY,
+    val agentMode: AgentMode = AgentMode.SINGLE,
     val enableThinking: Boolean = true,
     val kvType: String = "q4_0",
     val temperature: Float = 0.20f,
@@ -85,7 +111,10 @@ data class ModelDescriptor(
     val tensorCount: Long,
     val ggufVersion: Int = 3,
     val isPak: Boolean = false,
+    val isDirectAsset: Boolean = false,
     val nCtx: Int = 4096,
     val trainCtx: Int = 4096,
-    val usedGpu: Boolean = false,
-)
+    val gpuLayers: Int = 0,
+) {
+    val usedGpu: Boolean get() = gpuLayers > 0
+}

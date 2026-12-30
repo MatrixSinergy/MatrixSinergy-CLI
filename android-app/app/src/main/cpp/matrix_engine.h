@@ -39,7 +39,7 @@ struct EngineConfig {
     float temperature = 0.25f;
     bool flash_attn = true;
     bool repack_weights = false;  // Zero-copy Asset (--no-repack)
-    bool use_vulkan = false;      // Opt-in GPU Vulkan (solo si el usuario lo activa y el driver es estable)
+    int32_t gpu_layers = 0;       // 0=CPU, 10=GPU Ligero, 18=GPU Medio, 99=GPU Total
     bool enable_thinking = true;  // Permite razonamiento <think> o lo suprime (/no_think)
     std::string kv_type = "q4_0"; // q4_0 para minima RAM incluso en 16K-32K ctx
     std::string system_prompt = "Eres MatrixSinergy, un asistente claro, preciso y conciso en espanol.";
@@ -59,6 +59,8 @@ struct GenerationMetrics {
 struct StreamCallbacks {
     std::function<void(const std::string&)> on_thinking;
     std::function<void(const std::string&)> on_content;
+    // stage: 0 = prefill (done/total prompt tokens), 1 = generating (done tokens, live tps)
+    std::function<void(int32_t stage, int32_t done, int32_t total, double tps)> on_progress;
     std::function<void(const GenerationMetrics&)> on_complete;
     std::function<void(const std::string&)> on_error;
 };
@@ -103,6 +105,7 @@ public:
     const EngineConfig& config() const { return config_; }
     bool hasGpuBackend() const { return has_gpu_backend_; }
     bool isUsingGpu() const { return active_gpu_layers_ > 0; }
+    int32_t activeGpuLayers() const { return active_gpu_layers_; }
     int32_t modelTrainCtx() const { return model_train_ctx_; }
     std::string acceleratorsSummary() const { return accelerators_summary_; }
 

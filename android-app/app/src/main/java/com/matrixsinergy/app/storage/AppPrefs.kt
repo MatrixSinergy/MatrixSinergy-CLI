@@ -1,6 +1,8 @@
 package com.matrixsinergy.app.storage
 
 import android.content.Context
+import com.matrixsinergy.app.engine.AgentMode
+import com.matrixsinergy.app.engine.GpuProfile
 
 enum class AppThemeMode(val key: String, val label: String) {
     MATRIX("matrix", "Matrix Oscuro"),
@@ -36,21 +38,25 @@ object AppPrefs {
         sp(context).edit().putBoolean("tool_shell", v).apply()
     }
 
-    fun isRootShellEnabled(context: Context): Boolean = sp(context).getBoolean("tool_root_shell", false)
-    fun setRootShellEnabled(context: Context, v: Boolean) {
-        sp(context).edit().putBoolean("tool_root_shell", v).apply()
-    }
-
     fun isAutoTtsEnabled(context: Context): Boolean = sp(context).getBoolean("auto_tts", false)
     fun setAutoTtsEnabled(context: Context, v: Boolean) {
         sp(context).edit().putBoolean("auto_tts", v).apply()
     }
 
-    // Safe-mode guard para GPU Vulkan: si el driver GPU crashea durante la carga,
-    // el proximo arranque detecta la bandera y revierte automaticamente a CPU.
-    fun isGpuRequested(context: Context): Boolean = sp(context).getBoolean("use_gpu_vulkan", false)
-    fun setGpuRequested(context: Context, v: Boolean) {
-        sp(context).edit().putBoolean("use_gpu_vulkan", v).apply()
+    fun getAgentMode(context: Context): AgentMode =
+        AgentMode.fromKey(sp(context).getString("agent_mode", AgentMode.SINGLE.key))
+
+    fun setAgentMode(context: Context, mode: AgentMode) {
+        sp(context).edit().putString("agent_mode", mode.key).apply()
+    }
+
+    fun getGpuProfile(context: Context): GpuProfile {
+        val layers = sp(context).getInt("gpu_layers", 0)
+        return GpuProfile.fromLayers(layers)
+    }
+
+    fun setGpuProfile(context: Context, profile: GpuProfile) {
+        sp(context).edit().putInt("gpu_layers", profile.layers).apply()
     }
 
     fun markGpuProbePending(context: Context, pending: Boolean) {
@@ -62,7 +68,7 @@ object AppPrefs {
         if (crashed) {
             sp(context).edit()
                 .putBoolean("gpu_probe_pending", false)
-                .putBoolean("use_gpu_vulkan", false)
+                .putInt("gpu_layers", 0)
                 .apply()
         }
         return crashed

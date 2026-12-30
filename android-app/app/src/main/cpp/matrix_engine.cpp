@@ -6,6 +6,7 @@
 #include <cstring>
 #include <dirent.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <vector>
 
@@ -293,7 +294,8 @@ bool MatrixEngine::ensureContextLocked(std::string* out_err) {
         cparams.abort_callback_data = &cancel_flag_;
         cparams.no_perf = true;
         cparams.kv_unified = true;
-        cparams.offload_kqv = (active_gpu_layers_ > 0);
+        // En modo hibrido (10-18 capas) mantenemos KV en CPU para no saturar SurfaceFlinger/UI Android
+        cparams.offload_kqv = (active_gpu_layers_ >= 99);
         return llama_init_from_model(model_, cparams);
     };
 
@@ -356,8 +358,8 @@ bool MatrixEngine::loadFromFd(
         const LoadProgressCallback& on_progress,
         std::string* out_err) {
     if (!backends_loaded_) {
-        initBackends("", cfg.use_vulkan);
-    } else if (cfg.use_vulkan && !gpu_plugin_loaded_) {
+        initBackends("", cfg.gpu_layers > 0);
+    } else if (cfg.gpu_layers > 0 && !gpu_plugin_loaded_) {
         enableGpuBackend();
     }
 
@@ -392,22 +394,27 @@ bool MatrixEngine::loadFromFd(
         return false;
     }
 
-    // Seleccion explicita de dispositivos: CPU puro por defecto, o Vulkan GPU si el usuario lo activo
+    // Hint al kernel Linux para acceso aleatorio sin readahead excesivo (clave en 3-4GB eMMC)
+#ifdef POSIX_FADV_RANDOM
+    ::posix_fadvise(use_fd, static_cast<off_t>(p.data_offset), static_cast<off_t>(p.data_size), POSIX_FADV_RANDOM);
+#endif
+
+    // Seleccion explicita de dispositivos: CPU puro por defecto, o Vulkan GPU hibrido/total
     ggml_backend_dev_t cpu_only_devs[2] = {
         ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU),
         nullptr
     };
 
     LoadProgressBridge prog_bridge{&on_progress, &cancel_flag_, -1.0f};
-    const bool want_gpu = cfg.use_vulkan && has_gpu_backend_;
+    const int32_t req_gpu_layers = (cfg.gpu_layers > 0 && has_gpu_backend_) ? cfg.gpu_layers : 0;
 
-    auto tryLoad = [&](bool with_gpu) -> llama_model* {
+    auto tryLoad = [&](int32_t n_gpu_layers) -> llama_model* {
         if (::fseeko(fp, static_cast<off_t>(p.data_offset), SEEK_SET) != 0) {
             return nullptr;
         }
         llama_model_params mparams = llama_model_default_params();
-        mparams.devices = with_gpu ? nullptr : (cpu_only_devs[0] ? cpu_only_devs : nullptr);
-        mparams.n_gpu_layers = with_gpu ? 99 : 0;
+        mparams.devices = (n_gpu_layers > 0) ? nullptr : (cpu_only_devs[0] ? cpu_only_devs : nullptr);
+        mparams.n_gpu_layers = n_gpu_layers;
         // Streaming bajo demanda estilo motor de videojuegos (mmap zero-copy + lazy tensors)
         mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
         mparams.lazy_mode = LLAMA_LAZY_MODE_ON;
@@ -418,13 +425,13 @@ bool MatrixEngine::loadFromFd(
         return llama_model_load_from_file_ptr(fp, mparams);
     };
 
-    int32_t chosen_gpu = want_gpu ? 99 : 0;
-    llama_model* m = tryLoad(want_gpu);
-    if (!m && want_gpu && !cancel_flag_.load(std::memory_order_acquire)) {
-        MLOGE("Carga en GPU Vulkan fallo; reintentando en CPU...");
+    int32_t chosen_gpu = req_gpu_layers;
+    llama_model* m = tryLoad(req_gpu_layers);
+    if (!m && req_gpu_layers > 0 && !cancel_flag_.load(std::memory_order_acquire)) {
+        MLOGE("Carga en GPU Vulkan (%d capas) fallo; reintentando en CPU...", req_gpu_layers);
         chosen_gpu = 0;
         prog_bridge.last_reported = -1.0f;
-        m = tryLoad(false);
+        m = tryLoad(0);
     }
 
     if (!m) {
@@ -622,6 +629,10 @@ bool MatrixEngine::generateStream(const std::string& prompt, const StreamCallbac
 
     const int32_t chunk_sz = std::max(1, config_.n_ubatch);
     bool decode_ok = true;
+    const auto t_prefill = std::chrono::steady_clock::now();
+    if (cb.on_progress) {
+        cb.on_progress(0, cached_tokens, n_tok, 0.0);
+    }
     for (int32_t i = cached_tokens; i < n_tok; i += chunk_sz) {
         if (cancel_flag_.load(std::memory_order_acquire)) {
             decode_ok = false;
@@ -634,6 +645,13 @@ bool MatrixEngine::generateStream(const std::string& prompt, const StreamCallbac
             break;
         }
         kv_tokens_.insert(kv_tokens_.end(), tokens.begin() + i, tokens.begin() + i + n_cur);
+        if (cb.on_progress) {
+            const int32_t done_p = i + n_cur;
+            const double p_ms = std::max(1.0, std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_prefill).count());
+            const double p_tps = (done_p - cached_tokens) * 1000.0 / p_ms;
+            cb.on_progress(0, done_p, n_tok, p_tps);
+        }
     }
 
     if (decode_ok && !cancel_flag_.load(std::memory_order_acquire)) {
@@ -669,6 +687,11 @@ bool MatrixEngine::generateStream(const std::string& prompt, const StreamCallbac
                 parser.feedContent(std::string(piece_buf, static_cast<size_t>(n_ch)));
             }
             ++gen_tokens;
+            if (cb.on_progress && (gen_tokens == 1 || (gen_tokens % 4) == 0)) {
+                const double elapsed = std::max(1.0, std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t0).count() - ttft_ms);
+                cb.on_progress(1, gen_tokens, max_gen, gen_tokens * 1000.0 / elapsed);
+            }
 
             llama_token next = tok;
             llama_batch next_batch = llama_batch_get_one(&next, 1);
@@ -733,6 +756,12 @@ void MatrixEngine::sleepIdle() {
     cancel_flag_.store(true, std::memory_order_release);
 #ifdef MATRIX_WITH_LLAMA
     freeContextLocked();
+    if (model_fp_ != nullptr) {
+#ifdef POSIX_FADV_DONTNEED
+        ::posix_fadvise(fileno(model_fp_), static_cast<off_t>(probe_.data_offset),
+                        static_cast<off_t>(probe_.data_size), POSIX_FADV_DONTNEED);
+#endif
+    }
     if (model_ != nullptr) {
         state_.store(EngineState::IdleSleeping, std::memory_order_release);
     }
