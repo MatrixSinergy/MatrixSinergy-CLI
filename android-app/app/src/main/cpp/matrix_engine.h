@@ -38,9 +38,10 @@ struct EngineConfig {
     float repeat_penalty = 1.10f;
     float temperature = 0.25f;
     bool flash_attn = true;
-    bool repack_weights = false;  // SIEMPRE false en modo Asset zero-copy (--no-repack: evita copiar 2.5GB a RssAnon/Swap)
+    bool repack_weights = false;  // Zero-copy Asset (--no-repack)
+    bool use_vulkan = false;      // Opt-in GPU Vulkan (solo si el usuario lo activa y el driver es estable)
     bool enable_thinking = true;  // Permite razonamiento <think> o lo suprime (/no_think)
-    std::string kv_type = "q4_0"; // Fijo en q4_0 para minima RAM (identico a Termux CLI)
+    std::string kv_type = "q4_0"; // q4_0 para minima RAM incluso en 16K-32K ctx
     std::string system_prompt = "Eres MatrixSinergy, un asistente claro, preciso y conciso en espanol.";
 };
 
@@ -52,6 +53,7 @@ struct GenerationMetrics {
     int32_t generated_tokens = 0;
     double tokens_per_sec = 0.0;
     bool cancelled = false;
+    bool used_gpu = false;
 };
 
 struct StreamCallbacks {
@@ -68,9 +70,9 @@ public:
     MatrixEngine();
     ~MatrixEngine();
 
-    // Carga SOLO los backends dinamicos CPU ARM64 (armv8.0 -> armv9.2) desde nativeLibraryDir.
-    // Evita cargar libggml-vulkan.so que crashea en drivers Mali (TB350FU/TB321FU).
-    void initBackends(const std::string& backend_dir);
+    // Carga el backend CPU ARM64 de mayor puntaje (best_score) y opcionalmente Vulkan GPU
+    void initBackends(const std::string& backend_dir, bool allow_gpu = false);
+    bool enableGpuBackend();
 
     bool loadFromFd(
         int fd,
@@ -99,6 +101,9 @@ public:
     const CpuTopologyInfo& topology() const { return topology_; }
     const ModelProbeResult& modelInfo() const { return probe_; }
     const EngineConfig& config() const { return config_; }
+    bool hasGpuBackend() const { return has_gpu_backend_; }
+    bool isUsingGpu() const { return active_gpu_layers_ > 0; }
+    int32_t modelTrainCtx() const { return model_train_ctx_; }
     std::string acceleratorsSummary() const { return accelerators_summary_; }
 
 private:
@@ -123,6 +128,11 @@ private:
     ModelProbeResult probe_{};
     std::vector<std::pair<std::string, std::string>> history_;
     bool backends_loaded_ = false;
+    bool gpu_plugin_loaded_ = false;
+    bool has_gpu_backend_ = false;
+    int32_t active_gpu_layers_ = 0;
+    int32_t model_train_ctx_ = 8192;
+    std::string backend_dir_;
     std::string accelerators_summary_;
     std::atomic<EngineState> state_{EngineState::ColdUnloaded};
     std::atomic<bool> cancel_flag_{false};

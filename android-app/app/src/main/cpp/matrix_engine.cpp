@@ -5,7 +5,7 @@
 #include <chrono>
 #include <cstring>
 #include <dirent.h>
-#include <fcntl.h>
+#include <dlfcn.h>
 #include <unistd.h>
 #include <vector>
 
@@ -115,9 +115,24 @@ MatrixEngine::~MatrixEngine() {
     unloadCold();
 }
 
-void MatrixEngine::initBackends(const std::string& backend_dir) {
+void MatrixEngine::initBackends(const std::string& backend_dir, bool allow_gpu) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (backends_loaded_) return;
+    if (!backend_dir.empty()) backend_dir_ = backend_dir;
+    if (backends_loaded_) {
+        if (allow_gpu && !gpu_plugin_loaded_) {
+            // Cargar Vulkan bajo demanda si el usuario lo activo despues
+#ifdef MATRIX_WITH_LLAMA
+            if (!backend_dir_.empty()) {
+                const std::string vk_path = backend_dir_ + "/libggml-vulkan.so";
+                if (ggml_backend_load(vk_path.c_str()) != nullptr) {
+                    gpu_plugin_loaded_ = true;
+                    refreshAcceleratorsLocked();
+                }
+            }
+#endif
+        }
+        return;
+    }
     backends_loaded_ = true;
 
 #ifdef MATRIX_WITH_LLAMA
@@ -129,36 +144,91 @@ void MatrixEngine::initBackends(const std::string& backend_dir) {
         }
     }, nullptr);
 #endif
-    // Usar el selector nativo best_score de ggml (libggml-vulkan.so no esta en el APK).
-    // Garantiza cargar SOLO el backend CPU mas rapido (ej. armv8.2_2 DOTPROD+FP16 en TB350FU).
-    if (!backend_dir.empty()) {
-        ggml_backend_load_all_from_path(backend_dir.c_str());
-    } else {
+    // Evaluar ggml_backend_score() en cada libggml-cpu-*.so y cargar SOLO la mejor variante
+    // (ej. armv8.2_2 DOTPROD+FP16 en TB350FU/TB321FU, armv8.0_1 en CAT S52).
+    // Nunca carga libggml-vulkan.so a menos que allow_gpu == true.
+    bool loaded_cpu = false;
+    if (!backend_dir_.empty()) {
+        int best_score = 0;
+        std::string best_path;
+        if (DIR* d = ::opendir(backend_dir_.c_str())) {
+            while (struct dirent* ent = ::readdir(d)) {
+                const std::string name = ent->d_name;
+                if (name.rfind("libggml-cpu", 0) == 0 &&
+                    name.size() > 3 && name.compare(name.size() - 3, 3, ".so") == 0) {
+                    const std::string full = backend_dir_ + "/" + name;
+                    void* h = ::dlopen(full.c_str(), RTLD_NOW | RTLD_LOCAL);
+                    if (h) {
+                        using ScoreFn = int (*)();
+                        auto fn = reinterpret_cast<ScoreFn>(::dlsym(h, "ggml_backend_score"));
+                        int s = fn ? fn() : 1;
+                        if (s > best_score) {
+                            best_score = s;
+                            best_path = full;
+                        }
+                        ::dlclose(h);
+                    }
+                }
+            }
+            ::closedir(d);
+        }
+        if (!best_path.empty()) {
+            if (ggml_backend_load(best_path.c_str()) != nullptr) {
+                loaded_cpu = true;
+                MLOGI("Mejor backend CPU cargado (score=%d): %s", best_score, best_path.c_str());
+            }
+        }
+        if (allow_gpu) {
+            const std::string vk_path = backend_dir_ + "/libggml-vulkan.so";
+            if (ggml_backend_load(vk_path.c_str()) != nullptr) {
+                gpu_plugin_loaded_ = true;
+                MLOGI("Backend Vulkan GPU cargado bajo demanda");
+            }
+        }
+    }
+    if (!loaded_cpu) {
         ggml_backend_load_all();
     }
     llama_backend_init();
     refreshAcceleratorsLocked();
     MLOGI("Aceleradores activos: %s", accelerators_summary_.c_str());
 #else
-    (void)backend_dir;
+    (void)allow_gpu;
 #endif
+}
+
+bool MatrixEngine::enableGpuBackend() {
+    initBackends(backend_dir_, true);
+    return has_gpu_backend_;
 }
 
 #ifdef MATRIX_WITH_LLAMA
 void MatrixEngine::refreshAcceleratorsLocked() {
+    has_gpu_backend_ = false;
+    std::string gpus;
     std::string cpus;
     const size_t n = ggml_backend_dev_count();
     for (size_t i = 0; i < n; ++i) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
         if (!dev) continue;
-        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
-            const char* desc = ggml_backend_dev_description(dev);
-            const char* name = ggml_backend_dev_name(dev);
+        const auto type = ggml_backend_dev_type(dev);
+        const char* desc = ggml_backend_dev_description(dev);
+        const char* name = ggml_backend_dev_name(dev);
+        std::string item = (desc && desc[0]) ? desc : (name ? name : "dev");
+        if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            has_gpu_backend_ = true;
+            if (!gpus.empty()) gpus += ", ";
+            gpus += item;
+        } else if (type == GGML_BACKEND_DEVICE_TYPE_CPU) {
             if (!cpus.empty()) cpus += ", ";
-            cpus += (desc && desc[0]) ? desc : (name ? name : "CPU");
+            cpus += item;
         }
     }
-    accelerators_summary_ = "CPU (" + (cpus.empty() ? "ARM64 NEON" : cpus) + ") | " + topology_.summary;
+    if (!gpus.empty()) {
+        accelerators_summary_ = "GPU: " + gpus + " | CPU: " + topology_.summary;
+    } else {
+        accelerators_summary_ = "CPU (" + (cpus.empty() ? "ARM64 NEON" : cpus) + ") | " + topology_.summary;
+    }
 }
 
 void MatrixEngine::freeContextLocked() {
@@ -222,7 +292,8 @@ bool MatrixEngine::ensureContextLocked(std::string* out_err) {
         cparams.abort_callback = g_llama_abort_cb;
         cparams.abort_callback_data = &cancel_flag_;
         cparams.no_perf = true;
-        cparams.offload_kqv = false;
+        cparams.kv_unified = true;
+        cparams.offload_kqv = (active_gpu_layers_ > 0);
         return llama_init_from_model(model_, cparams);
     };
 
@@ -285,7 +356,9 @@ bool MatrixEngine::loadFromFd(
         const LoadProgressCallback& on_progress,
         std::string* out_err) {
     if (!backends_loaded_) {
-        initBackends("");
+        initBackends("", cfg.use_vulkan);
+    } else if (cfg.use_vulkan && !gpu_plugin_loaded_) {
+        enableGpuBackend();
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
@@ -319,32 +392,40 @@ bool MatrixEngine::loadFromFd(
         return false;
     }
 
-    // Forzar lista explicita de dispositivo CPU
+    // Seleccion explicita de dispositivos: CPU puro por defecto, o Vulkan GPU si el usuario lo activo
     ggml_backend_dev_t cpu_only_devs[2] = {
         ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU),
         nullptr
     };
 
     LoadProgressBridge prog_bridge{&on_progress, &cancel_flag_, -1.0f};
+    const bool want_gpu = cfg.use_vulkan && has_gpu_backend_;
 
-    auto tryLoad = [&](bool use_repack) -> llama_model* {
+    auto tryLoad = [&](bool with_gpu) -> llama_model* {
         if (::fseeko(fp, static_cast<off_t>(p.data_offset), SEEK_SET) != 0) {
             return nullptr;
         }
         llama_model_params mparams = llama_model_default_params();
-        mparams.devices = cpu_only_devs[0] ? cpu_only_devs : nullptr;
-        mparams.n_gpu_layers = 0;
+        mparams.devices = with_gpu ? nullptr : (cpu_only_devs[0] ? cpu_only_devs : nullptr);
+        mparams.n_gpu_layers = with_gpu ? 99 : 0;
         // Streaming bajo demanda estilo motor de videojuegos (mmap zero-copy + lazy tensors)
         mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
         mparams.lazy_mode = LLAMA_LAZY_MODE_ON;
         mparams.check_tensors = false;
-        mparams.use_extra_bufts = use_repack;
+        mparams.use_extra_bufts = false;
         mparams.progress_callback = g_llama_progress_cb;
         mparams.progress_callback_user_data = &prog_bridge;
         return llama_model_load_from_file_ptr(fp, mparams);
     };
 
-    llama_model* m = tryLoad(false);
+    int32_t chosen_gpu = want_gpu ? 99 : 0;
+    llama_model* m = tryLoad(want_gpu);
+    if (!m && want_gpu && !cancel_flag_.load(std::memory_order_acquire)) {
+        MLOGE("Carga en GPU Vulkan fallo; reintentando en CPU...");
+        chosen_gpu = 0;
+        prog_bridge.last_reported = -1.0f;
+        m = tryLoad(false);
+    }
 
     if (!m) {
         std::fclose(fp);
@@ -360,6 +441,12 @@ bool MatrixEngine::loadFromFd(
     model_ = m;
     probe_ = std::move(p);
     config_ = cfg;
+    active_gpu_layers_ = chosen_gpu;
+    model_train_ctx_ = llama_model_n_ctx_train(m);
+    if (model_train_ctx_ <= 0) model_train_ctx_ = 8192;
+    if (config_.n_ctx > model_train_ctx_) {
+        config_.n_ctx = model_train_ctx_;
+    }
 
     if (on_progress) on_progress(0.92f, "Inicializando KV-cache y threadpool big.LITTLE...");
     if (!ensureContextLocked(out_err)) {
@@ -630,6 +717,7 @@ bool MatrixEngine::generateStream(const std::string& prompt, const StreamCallbac
     m.generated_tokens = gen_tokens;
     m.tokens_per_sec = gen_tokens > 0 ? (gen_tokens * 1000.0 / gen_ms) : 0.0;
     m.cancelled = cancel_flag_.load(std::memory_order_acquire);
+    m.used_gpu = (active_gpu_layers_ > 0);
 
     state_.store(EngineState::ReadyActive, std::memory_order_release);
     if (cb.on_complete) cb.on_complete(m);

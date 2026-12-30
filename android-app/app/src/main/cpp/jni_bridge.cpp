@@ -27,8 +27,13 @@ extern "C" {
 
 JNIEXPORT void JNICALL
 Java_com_matrixsinergy_app_engine_NativeEngine_nativeInit(
-        JNIEnv* env, jobject, jstring jBackendDir) {
-    engine().initBackends(jstrToStd(env, jBackendDir));
+        JNIEnv* env, jobject, jstring jBackendDir, jboolean allowGpu) {
+    engine().initBackends(jstrToStd(env, jBackendDir), allowGpu == JNI_TRUE);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_matrixsinergy_app_engine_NativeEngine_nativeHasGpu(JNIEnv*, jobject) {
+    return engine().hasGpuBackend() ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jstring JNICALL
@@ -40,7 +45,7 @@ JNIEXPORT jstring JNICALL
 Java_com_matrixsinergy_app_engine_NativeEngine_nativeLoadFromFd(
         JNIEnv* env, jobject,
         jint fd, jint nCtx, jint nBatch, jint nUbatch,
-        jint threadsOverride, jboolean repackWeights, jboolean enableThinking,
+        jint threadsOverride, jboolean useVulkan, jboolean enableThinking,
         jstring jKvType, jfloat temperature, jfloat topP, jint topK,
         jfloat repeatPenalty, jint maxTokens, jstring jSystemPrompt,
         jobject progressCb) {
@@ -49,7 +54,7 @@ Java_com_matrixsinergy_app_engine_NativeEngine_nativeLoadFromFd(
     cfg.n_batch = nBatch;
     cfg.n_ubatch = nUbatch;
     cfg.threads_override = threadsOverride;
-    cfg.repack_weights = (repackWeights == JNI_TRUE);
+    cfg.use_vulkan = (useVulkan == JNI_TRUE);
     cfg.enable_thinking = (enableThinking == JNI_TRUE);
     cfg.kv_type = jstrToStd(env, jKvType);
     if (cfg.kv_type.empty()) cfg.kv_type = "q4_0";
@@ -82,7 +87,10 @@ Java_com_matrixsinergy_app_engine_NativeEngine_nativeLoadFromFd(
     std::string ok = "OK:" + p.entry_name + "|" + std::to_string(p.data_size) +
                      "|" + std::to_string(p.tensor_count) +
                      "|" + std::to_string(p.gguf_version) +
-                     "|" + std::to_string(static_cast<int>(p.format));
+                     "|" + std::to_string(static_cast<int>(p.format)) +
+                     "|" + (engine().isUsingGpu() ? "1" : "0") +
+                     "|" + std::to_string(engine().modelTrainCtx()) +
+                     "|" + std::to_string(engine().config().n_ctx);
     return env->NewStringUTF(ok.c_str());
 }
 
@@ -104,7 +112,7 @@ Java_com_matrixsinergy_app_engine_NativeEngine_nativeGenerate(
     jclass cls = env->GetObjectClass(callback);
     jmethodID mThink = env->GetMethodID(cls, "onThinkingBytes", "([B)V");
     jmethodID mContent = env->GetMethodID(cls, "onContentBytes", "([B)V");
-    jmethodID mDone = env->GetMethodID(cls, "onComplete", "(DDIIIDZ)V");
+    jmethodID mDone = env->GetMethodID(cls, "onComplete", "(DDIIIDZZ)V");
     jmethodID mErr = env->GetMethodID(cls, "onError", "(Ljava/lang/String;)V");
 
     auto sendBytes = [&](jmethodID mid, const std::string& s) {
@@ -125,7 +133,8 @@ Java_com_matrixsinergy_app_engine_NativeEngine_nativeGenerate(
                             m.ttft_ms, m.total_ms, m.prompt_tokens,
                             m.cached_tokens, m.generated_tokens,
                             m.tokens_per_sec,
-                            m.cancelled ? JNI_TRUE : JNI_FALSE);
+                            m.cancelled ? JNI_TRUE : JNI_FALSE,
+                            m.used_gpu ? JNI_TRUE : JNI_FALSE);
     };
     cb.on_error = [&](const std::string& e) {
         jstring s = env->NewStringUTF(e.c_str());

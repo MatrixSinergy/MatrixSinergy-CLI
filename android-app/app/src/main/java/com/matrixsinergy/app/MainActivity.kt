@@ -2,6 +2,7 @@ package com.matrixsinergy.app
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -13,14 +14,20 @@ import android.os.Bundle
 import android.os.IBinder
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.speech.RecognizerIntent
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
 import com.matrixsinergy.app.service.ModelOrchestratorService
+import com.matrixsinergy.app.storage.AppThemeMode
+import com.matrixsinergy.app.tools.VoiceManager
 import com.matrixsinergy.app.ui.ChatScreen
 import com.matrixsinergy.app.ui.ChatViewModel
 import com.matrixsinergy.app.ui.theme.MatrixTheme
@@ -29,6 +36,7 @@ class MainActivity : ComponentActivity() {
 
     private val vm: ChatViewModel by viewModels()
     private var bound = false
+    private var pendingVoiceCallback: ((String) -> Unit)? = null
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
@@ -45,6 +53,25 @@ class MainActivity : ComponentActivity() {
     private val notifPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { _ -> }
+
+    private val audioPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) launchSpeechInput()
+    }
+
+    private val speechLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val matches = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+            val text = matches?.firstOrNull().orEmpty().trim()
+            if (text.isNotEmpty()) {
+                pendingVoiceCallback?.invoke(text)
+            }
+        }
+        pendingVoiceCallback = null
+    }
 
     private val pickModelLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -69,12 +96,17 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val pickAttachmentLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            vm.addAttachment(this, uri)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(0xFF090D0B.toInt()),
-            navigationBarStyle = SystemBarStyle.dark(0xFF090D0B.toInt())
-        )
+        applySystemBars(AppThemeMode.MATRIX)
 
         // Inicializa EngineHolder inmediatamente sin esperar al ForegroundService
         vm.initialize(applicationContext)
@@ -95,14 +127,54 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
-            MatrixTheme {
+            val ui by vm.uiState.collectAsState()
+            LaunchedEffect(ui.themeMode) {
+                applySystemBars(ui.themeMode)
+            }
+            MatrixTheme(mode = ui.themeMode) {
                 ChatScreen(
                     vm = vm,
                     onPickModel = { pickModelLauncher.launch(arrayOf("*/*")) },
                     onPickGgufToPack = { pickGgufToPackLauncher.launch(arrayOf("*/*")) },
+                    onPickAttachment = { pickAttachmentLauncher.launch(arrayOf("*/*")) },
+                    onVoiceInput = { onResult ->
+                        pendingVoiceCallback = onResult
+                        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                            == PackageManager.PERMISSION_GRANTED
+                        ) {
+                            launchSpeechInput()
+                        } else {
+                            audioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    },
                     onRequestBatteryUnrestricted = { openBatteryOptimizationPrompt() },
                 )
             }
+        }
+    }
+
+    private fun applySystemBars(mode: AppThemeMode) {
+        when (mode) {
+            AppThemeMode.LIGHT -> enableEdgeToEdge(
+                statusBarStyle = SystemBarStyle.light(0xFFFFFFFF.toInt(), 0xFFFFFFFF.toInt()),
+                navigationBarStyle = SystemBarStyle.light(0xFFFFFFFF.toInt(), 0xFFFFFFFF.toInt()),
+            )
+            AppThemeMode.OLED_BLACK -> enableEdgeToEdge(
+                statusBarStyle = SystemBarStyle.dark(0xFF000000.toInt()),
+                navigationBarStyle = SystemBarStyle.dark(0xFF000000.toInt()),
+            )
+            AppThemeMode.MATRIX -> enableEdgeToEdge(
+                statusBarStyle = SystemBarStyle.dark(0xFF090D0B.toInt()),
+                navigationBarStyle = SystemBarStyle.dark(0xFF090D0B.toInt()),
+            )
+        }
+    }
+
+    private fun launchSpeechInput() {
+        try {
+            speechLauncher.launch(VoiceManager.createSpeechInputIntent())
+        } catch (_: Exception) {
+            pendingVoiceCallback = null
         }
     }
 

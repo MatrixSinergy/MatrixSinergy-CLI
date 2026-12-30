@@ -41,8 +41,8 @@ class ModelOrchestratorService : Service() {
         const val ACTION_STOP_GEN = "com.matrixsinergy.app.ACTION_STOP_GEN"
         const val ACTION_COLD_SLEEP = "com.matrixsinergy.app.ACTION_COLD_SLEEP"
 
-        private const val IDLE_SLEEP_MS = 10 * 60 * 1000L
-        private const val COLD_SLEEP_MS = 20 * 60 * 1000L
+        private const val IDLE_SLEEP_MS = 30 * 60 * 1000L
+        private const val COLD_SLEEP_MS = 60 * 60 * 1000L
     }
 
     inner class LocalBinder : Binder() {

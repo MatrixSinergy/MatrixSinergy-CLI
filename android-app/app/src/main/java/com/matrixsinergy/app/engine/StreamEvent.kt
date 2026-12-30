@@ -11,6 +11,7 @@ sealed class StreamEvent {
         val generatedTokens: Int,
         val tokensPerSec: Double,
         val cancelled: Boolean,
+        val usedGpu: Boolean = false,
     ) : StreamEvent()
     data class Error(val message: String) : StreamEvent()
 }
@@ -34,23 +35,38 @@ enum class PerfPreset(
     val nBatch: Int,
     val nUbatch: Int,
 ) {
-    ECO("Chat 2K", "Contexto corto · Ideal 4 GB RAM", 2048, 256, 64),
-    BALANCED("Chat 4K", "Contexto medio · Ideal 6 GB RAM", 4096, 512, 128),
-    PRO("Chat 8K", "Contexto amplio · Chats largos", 8192, 512, 128),
+    CTX_2K("2K", "Ligero · 4 GB RAM", 2048, 256, 64),
+    CTX_4K("4K", "Equilibrado · 6 GB RAM", 4096, 512, 128),
+    CTX_8K("8K", "Amplio · Chats largos", 8192, 512, 128),
+    CTX_16K("16K", "Extendido · Documentos", 16384, 512, 128),
+    CTX_32K("32K", "Máximo · Depende del modelo", 32768, 512, 128),
 }
 
+data class AttachmentItem(
+    val id: String,
+    val displayName: String,
+    val mimeType: String,
+    val uriString: String,
+    val sizeBytes: Long,
+    val isImage: Boolean,
+    val extractedText: String? = null,
+)
+
 /**
- * Solo expone ajustes 100% compatibles con el sistema Asset Zero-Copy:
- * internamente el motor SIEMPRE aplica --no-repack, KV q4_0, flash_attn,
- * -b 512 -ub 128, poll=0 y afinidad big.LITTLE (exactamente igual al CLI Termux).
+ * Ajustes 100% compatibles con el sistema Asset Zero-Copy:
+ * Internamente siempre aplica --no-repack, KV q4_0, flash_attn, kv_unified,
+ * poll=0 y afinidad big.LITTLE.
+ * El usuario puede elegir ventana de contexto (2K..32K, limitada por el modelo),
+ * acelerador (CPU ARM64 optimizado o GPU Vulkan con protección anti-crash),
+ * muestreo y system prompt.
  */
 data class EngineSettings(
-    val preset: PerfPreset = PerfPreset.BALANCED,
+    val preset: PerfPreset = PerfPreset.CTX_4K,
     val nCtx: Int = 4096,
     val nBatch: Int = 512,
     val nUbatch: Int = 128,
     val threadsOverride: Int = 0,
-    val repackWeights: Boolean = false,
+    val useVulkan: Boolean = false,
     val enableThinking: Boolean = true,
     val kvType: String = "q4_0",
     val temperature: Float = 0.20f,
@@ -58,7 +74,7 @@ data class EngineSettings(
     val topK: Int = 40,
     val repeatPenalty: Float = 1.10f,
     val maxTokens: Int = 1024,
-    val systemPrompt: String = "Eres MatrixSinergy, un asistente claro, preciso y conciso en espanol.",
+    val systemPrompt: String = "Eres MatrixSinergy, un asistente claro, preciso y conciso en español.",
 )
 
 data class ModelDescriptor(
@@ -70,5 +86,6 @@ data class ModelDescriptor(
     val ggufVersion: Int = 3,
     val isPak: Boolean = false,
     val nCtx: Int = 4096,
-    val repackWeights: Boolean = false,
+    val trainCtx: Int = 4096,
+    val usedGpu: Boolean = false,
 )

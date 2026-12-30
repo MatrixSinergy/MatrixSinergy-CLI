@@ -3,6 +3,7 @@ package com.matrixsinergy.app.engine
 import android.content.Context
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import com.matrixsinergy.app.storage.AppPrefs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -71,11 +72,13 @@ class NativeEngine {
             generatedTokens: Int,
             tokensPerSec: Double,
             cancelled: Boolean,
+            usedGpu: Boolean,
         )
         fun onError(message: String)
     }
 
-    private external fun nativeInit(backendDir: String)
+    private external fun nativeInit(backendDir: String, allowGpu: Boolean)
+    private external fun nativeHasGpu(): Boolean
     private external fun nativeGetTopology(): String
     private external fun nativeLoadFromFd(
         fd: Int,
@@ -83,7 +86,7 @@ class NativeEngine {
         nBatch: Int,
         nUbatch: Int,
         threadsOverride: Int,
-        repackWeights: Boolean,
+        useVulkan: Boolean,
         enableThinking: Boolean,
         kvType: String,
         temperature: Float,
@@ -111,10 +114,26 @@ class NativeEngine {
     private external fun nativeUnloadCold()
     private external fun nativeGetState(): Int
 
-    fun init(context: Context) {
-        val libDir = context.applicationInfo.nativeLibraryDir ?: ""
-        nativeInit(libDir)
+    @Volatile
+    private var appContext: Context? = null
+
+    fun init(context: Context, allowGpu: Boolean = false) {
+        val ctx = context.applicationContext
+        appContext = ctx
+        val libDir = ctx.applicationInfo.nativeLibraryDir ?: ""
+        if (allowGpu) {
+            AppPrefs.markGpuProbePending(ctx, true)
+        }
+        try {
+            nativeInit(libDir, allowGpu)
+        } finally {
+            if (allowGpu) {
+                AppPrefs.markGpuProbePending(ctx, false)
+            }
+        }
     }
+
+    fun hasGpuBackend(): Boolean = nativeHasGpu()
 
     fun getTopologySummary(): String = nativeGetTopology()
 
@@ -176,23 +195,33 @@ class NativeEngine {
                 onProgress(progress, stage)
             }
         }
-        val raw = nativeLoadFromFd(
-            fd = fd,
-            nCtx = s.nCtx,
-            nBatch = s.nBatch,
-            nUbatch = s.nUbatch,
-            threadsOverride = s.threadsOverride,
-            repackWeights = s.repackWeights,
-            enableThinking = s.enableThinking,
-            kvType = s.kvType,
-            temperature = s.temperature,
-            topP = s.topP,
-            topK = s.topK,
-            repeatPenalty = s.repeatPenalty,
-            maxTokens = s.maxTokens,
-            systemPrompt = s.systemPrompt,
-            progressCb = cb,
-        )
+        val ctx = appContext
+        if (s.useVulkan && ctx != null) {
+            AppPrefs.markGpuProbePending(ctx, true)
+        }
+        val raw = try {
+            nativeLoadFromFd(
+                fd = fd,
+                nCtx = s.nCtx,
+                nBatch = s.nBatch,
+                nUbatch = s.nUbatch,
+                threadsOverride = s.threadsOverride,
+                useVulkan = s.useVulkan,
+                enableThinking = s.enableThinking,
+                kvType = s.kvType,
+                temperature = s.temperature,
+                topP = s.topP,
+                topK = s.topK,
+                repeatPenalty = s.repeatPenalty,
+                maxTokens = s.maxTokens,
+                systemPrompt = s.systemPrompt,
+                progressCb = cb,
+            )
+        } finally {
+            if (s.useVulkan && ctx != null) {
+                AppPrefs.markGpuProbePending(ctx, false)
+            }
+        }
         return if (raw.startsWith("OK:")) {
             val parts = raw.removePrefix("OK:").split("|")
             val entry = parts.getOrNull(0) ?: displayName
@@ -200,6 +229,9 @@ class NativeEngine {
             val tensors = parts.getOrNull(2)?.toLongOrNull() ?: 0L
             val ggufV = parts.getOrNull(3)?.toIntOrNull() ?: 3
             val fmt = parts.getOrNull(4)?.toIntOrNull() ?: 1
+            val usedGpu = parts.getOrNull(5) == "1"
+            val trainCtx = parts.getOrNull(6)?.toIntOrNull() ?: s.nCtx
+            val effCtx = parts.getOrNull(7)?.toIntOrNull() ?: s.nCtx
             Result.success(
                 ModelDescriptor(
                     uriString = uriStr,
@@ -209,8 +241,9 @@ class NativeEngine {
                     tensorCount = tensors,
                     ggufVersion = ggufV,
                     isPak = (fmt == 2),
-                    nCtx = s.nCtx,
-                    repackWeights = s.repackWeights,
+                    nCtx = effCtx,
+                    trainCtx = trainCtx,
+                    usedGpu = usedGpu,
                 )
             )
         } else {
@@ -241,6 +274,7 @@ class NativeEngine {
                 generatedTokens: Int,
                 tokensPerSec: Double,
                 cancelled: Boolean,
+                usedGpu: Boolean,
             ) {
                 val remThink = thinkDec.flush()
                 if (remThink.isNotEmpty()) trySend(StreamEvent.Thinking(remThink))
@@ -255,6 +289,7 @@ class NativeEngine {
                         generatedTokens = generatedTokens,
                         tokensPerSec = tokensPerSec,
                         cancelled = cancelled,
+                        usedGpu = usedGpu,
                     )
                 )
                 close()
