@@ -58,6 +58,12 @@ elseif (EXISTS "${LLAMA_DIR}/CMakeLists.txt")
             )
             FetchContent_MakeAvailable(vulkan_headers vulkan_hpp)
             set(Vulkan_INCLUDE_DIR "${vulkan_headers_SOURCE_DIR}/include" CACHE PATH "" FORCE)
+            # Vulkan 1.1 (vkGetPhysicalDeviceFeatures2) existe desde Android API 29;
+            # al cargarse via dlopen (GGML_BACKEND_DL), Android 8-9 hace fallback limpio a CPU.
+            set(_vk_lib_29 "${CMAKE_SYSROOT}/usr/lib/aarch64-linux-android/29/libvulkan.so")
+            if (EXISTS "${_vk_lib_29}")
+                set(Vulkan_LIBRARY "${_vk_lib_29}" CACHE FILEPATH "" FORCE)
+            endif()
             include_directories(BEFORE
                 "${vulkan_hpp_SOURCE_DIR}"
                 "${vulkan_headers_SOURCE_DIR}/include"
