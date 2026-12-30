@@ -13,6 +13,7 @@
 #ifdef MATRIX_WITH_LLAMA
 struct llama_model;
 struct llama_context;
+struct ggml_threadpool;
 #endif
 
 namespace matrix {
@@ -76,6 +77,8 @@ private:
     FILE* model_fp_ = nullptr;
     llama_model* model_ = nullptr;
     llama_context* ctx_ = nullptr;
+    ggml_threadpool* threadpool_gen_ = nullptr;
+    ggml_threadpool* threadpool_batch_ = nullptr;
 #else
     MappedModel mapped_;
 #endif

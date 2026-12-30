@@ -22,8 +22,8 @@ class NativeEngine {
     }
 
     interface NativeStreamCallback {
-        fun onThinking(delta: String)
-        fun onContent(delta: String)
+        fun onThinkingBytes(delta: ByteArray)
+        fun onContentBytes(delta: ByteArray)
         fun onComplete(
             ttftMs: Double,
             totalMs: Double,
@@ -87,12 +87,12 @@ class NativeEngine {
 
     fun generateStream(prompt: String): Flow<StreamEvent> = callbackFlow {
         val cb = object : NativeStreamCallback {
-            override fun onThinking(delta: String) {
-                trySend(StreamEvent.Thinking(delta))
+            override fun onThinkingBytes(delta: ByteArray) {
+                trySend(StreamEvent.Thinking(String(delta, Charsets.UTF_8)))
             }
 
-            override fun onContent(delta: String) {
-                trySend(StreamEvent.Content(delta))
+            override fun onContentBytes(delta: ByteArray) {
+                trySend(StreamEvent.Content(String(delta, Charsets.UTF_8)))
             }
 
             override fun onComplete(

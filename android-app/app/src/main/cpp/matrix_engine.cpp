@@ -7,8 +7,18 @@
 #include <unistd.h>
 #include <vector>
 
+#ifdef __ANDROID__
+#include <android/log.h>
+#define MLOGI(...) __android_log_print(ANDROID_LOG_INFO, "MatrixEngine", __VA_ARGS__)
+#define MLOGE(...) __android_log_print(ANDROID_LOG_ERROR, "MatrixEngine", __VA_ARGS__)
+#else
+#define MLOGI(...) ((void)0)
+#define MLOGE(...) ((void)0)
+#endif
+
 #ifdef MATRIX_WITH_LLAMA
 #include "llama.h"
+#include "ggml-cpu.h"
 #endif
 
 namespace matrix {
@@ -52,6 +62,14 @@ MatrixEngine::MatrixEngine() : topology_(detectCpuTopology()) {
 #ifdef MATRIX_WITH_LLAMA
     static std::once_flag init_once;
     std::call_once(init_once, []() {
+#ifdef __ANDROID__
+        llama_log_set([](enum ggml_log_level level, const char* text, void*) {
+            if (!text || !text[0]) return;
+            if (level >= GGML_LOG_LEVEL_WARN) {
+                __android_log_print(ANDROID_LOG_WARN, "MatrixLlama", "%s", text);
+            }
+        }, nullptr);
+#endif
         llama_backend_init();
     });
 #endif
@@ -64,8 +82,17 @@ MatrixEngine::~MatrixEngine() {
 #ifdef MATRIX_WITH_LLAMA
 void MatrixEngine::freeContextLocked() {
     if (ctx_ != nullptr) {
+        llama_detach_threadpool(ctx_);
         llama_free(ctx_);
         ctx_ = nullptr;
+    }
+    if (threadpool_gen_ != nullptr) {
+        ggml_threadpool_free(threadpool_gen_);
+        threadpool_gen_ = nullptr;
+    }
+    if (threadpool_batch_ != nullptr) {
+        ggml_threadpool_free(threadpool_batch_);
+        threadpool_batch_ = nullptr;
     }
 }
 
@@ -109,6 +136,29 @@ bool MatrixEngine::ensureContextLocked(std::string* out_err) {
         if (out_err) *out_err = "llama_init_from_model fallo (RAM/ctx insuficiente)";
         return false;
     }
+
+    // Configurar threadpools con poll=0 y mascaras big.LITTLE para evitar thermal throttling
+    auto tp_gen = ggml_threadpool_params_default(topology_.recommended_gen_threads);
+    tp_gen.poll = 0;
+    if (topology_.gen_cpu_mask != 0) {
+        for (int i = 0; i < 64 && i < GGML_MAX_N_THREADS; ++i) {
+            tp_gen.cpumask[i] = ((topology_.gen_cpu_mask >> i) & 1ULL) != 0;
+        }
+    }
+    auto tp_batch = ggml_threadpool_params_default(topology_.recommended_batch_threads);
+    tp_batch.poll = 0;
+    if (topology_.batch_cpu_mask != 0) {
+        for (int i = 0; i < 64 && i < GGML_MAX_N_THREADS; ++i) {
+            tp_batch.cpumask[i] = ((topology_.batch_cpu_mask >> i) & 1ULL) != 0;
+        }
+    }
+    threadpool_gen_ = ggml_threadpool_new(&tp_gen);
+    threadpool_batch_ = ggml_threadpool_new(&tp_batch);
+    if (threadpool_gen_ && threadpool_batch_) {
+        llama_attach_threadpool(ctx_, threadpool_gen_, threadpool_batch_);
+    }
+    MLOGI("Contexto listo: ctx=%d batch=%d ubatch=%d %s",
+          config_.n_ctx, config_.n_batch, config_.n_ubatch, topology_.summary.c_str());
     return true;
 }
 #endif

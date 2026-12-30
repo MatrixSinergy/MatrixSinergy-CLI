@@ -24,8 +24,12 @@ android {
             cmake {
                 cppFlags += listOf("-std=c++20", "-O3")
                 arguments += listOf(
+                    "-DCMAKE_BUILD_TYPE=Release",
                     "-DANDROID_STL=c++_shared",
-                    "-DMATRIX_ENABLE_VULKAN=OFF"
+                    "-DMATRIX_ENABLE_VULKAN=OFF",
+                    "-DGGML_NATIVE=OFF",
+                    "-DCMAKE_C_FLAGS_RELEASE=-O3 -march=armv8.2-a+dotprod+fp16",
+                    "-DCMAKE_CXX_FLAGS_RELEASE=-O3 -march=armv8.2-a+dotprod+fp16"
                 )
             }
         }

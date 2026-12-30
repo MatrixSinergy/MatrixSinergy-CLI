@@ -47,22 +47,24 @@ Java_com_matrixsinergy_app_engine_NativeEngine_nativeGenerate(
     if (raw) env->ReleaseStringUTFChars(jPrompt, raw);
 
     jclass cls = env->GetObjectClass(callback);
-    jmethodID mThink = env->GetMethodID(cls, "onThinking", "(Ljava/lang/String;)V");
-    jmethodID mContent = env->GetMethodID(cls, "onContent", "(Ljava/lang/String;)V");
+    jmethodID mThink = env->GetMethodID(cls, "onThinkingBytes", "([B)V");
+    jmethodID mContent = env->GetMethodID(cls, "onContentBytes", "([B)V");
     jmethodID mDone = env->GetMethodID(cls, "onComplete", "(DDIIZ)V");
     jmethodID mErr = env->GetMethodID(cls, "onError", "(Ljava/lang/String;)V");
 
+    auto sendBytes = [&](jmethodID mid, const std::string& s) {
+        if (s.empty() || !mid) return;
+        jbyteArray arr = env->NewByteArray(static_cast<jsize>(s.size()));
+        if (!arr) return;
+        env->SetByteArrayRegion(arr, 0, static_cast<jsize>(s.size()),
+                                reinterpret_cast<const jbyte*>(s.data()));
+        env->CallVoidMethod(callback, mid, arr);
+        env->DeleteLocalRef(arr);
+    };
+
     matrix::StreamCallbacks cb;
-    cb.on_thinking = [&](const std::string& t) {
-        jstring s = env->NewStringUTF(t.c_str());
-        env->CallVoidMethod(callback, mThink, s);
-        env->DeleteLocalRef(s);
-    };
-    cb.on_content = [&](const std::string& c) {
-        jstring s = env->NewStringUTF(c.c_str());
-        env->CallVoidMethod(callback, mContent, s);
-        env->DeleteLocalRef(s);
-    };
+    cb.on_thinking = [&](const std::string& t) { sendBytes(mThink, t); };
+    cb.on_content = [&](const std::string& c) { sendBytes(mContent, c); };
     cb.on_complete = [&](const matrix::GenerationMetrics& m) {
         env->CallVoidMethod(callback, mDone,
                             m.ttft_ms, m.total_ms, m.prompt_tokens,

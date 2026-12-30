@@ -19,6 +19,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -215,6 +216,21 @@ private fun MessageBubble(msg: ChatMessage) {
                 }
             }
             Spacer(Modifier.height(6.dp))
+        }
+
+        if (msg.isStreaming && msg.thinking.isEmpty() && msg.content.isEmpty()) {
+            Text(
+                text = "Procesando prompt...",
+                color = MatrixGreenDim,
+                fontSize = 12.sp,
+                fontStyle = FontStyle.Italic
+            )
+            Spacer(Modifier.height(6.dp))
+            LinearProgressIndicator(
+                modifier = Modifier.fillMaxWidth(),
+                color = MatrixGreen,
+                trackColor = MatrixBorder
+            )
         }
 
         if (msg.content.isNotEmpty()) {

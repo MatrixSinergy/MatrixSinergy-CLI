@@ -43,6 +43,7 @@ elseif (EXISTS "${LLAMA_DIR}/CMakeLists.txt")
 endif()
 
 if (ANDROID)
+    target_link_libraries(matrix_core PUBLIC log)
     add_library(matrix_engine SHARED jni_bridge.cpp)
     target_link_libraries(matrix_engine PRIVATE matrix_core log android)
 endif()
