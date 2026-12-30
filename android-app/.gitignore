@@ -1,0 +1,12 @@
+.gradle/
+build/
+build_native/
+app/build/
+.idea/
+local.properties
+*.apk
+*.aab
+*.pak
+*.gguf
+*.so
+third_party/

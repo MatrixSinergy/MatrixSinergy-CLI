@@ -1,0 +1,2 @@
+-keep class com.matrixsinergy.app.engine.NativeEngine { *; }
+-keep class com.matrixsinergy.app.engine.NativeEngine$NativeStreamCallback { *; }

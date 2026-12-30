@@ -1,0 +1,362 @@
+#include "matrix_engine.h"
+#include "think_parser.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <unistd.h>
+#include <vector>
+
+#ifdef MATRIX_WITH_LLAMA
+#include "llama.h"
+#endif
+
+namespace matrix {
+
+#ifdef MATRIX_WITH_LLAMA
+namespace {
+
+bool g_llama_abort_cb(void* data) {
+    auto* flag = static_cast<std::atomic<bool>*>(data);
+    return flag != nullptr && flag->load(std::memory_order_acquire);
+}
+
+ggml_type parseKvType(const std::string& s) {
+    if (s == "q8_0") return GGML_TYPE_Q8_0;
+    if (s == "f16")  return GGML_TYPE_F16;
+    return GGML_TYPE_Q4_0;
+}
+
+std::string formatChatPrompt(const llama_model* model, const std::string& user_prompt) {
+    const char* tmpl = llama_model_chat_template(model, nullptr);
+    if (!tmpl || !tmpl[0]) {
+        return user_prompt;
+    }
+    llama_chat_message msgs[2] = {
+        {"system", "Eres MatrixSinergy, un asistente conciso y directo en espanol."},
+        {"user", user_prompt.c_str()},
+    };
+    int32_t needed = llama_chat_apply_template(tmpl, msgs, 2, true, nullptr, 0);
+    if (needed <= 0) return user_prompt;
+    std::string out(static_cast<size_t>(needed) + 1, '\0');
+    int32_t written = llama_chat_apply_template(tmpl, msgs, 2, true, out.data(), static_cast<int32_t>(out.size()));
+    if (written <= 0) return user_prompt;
+    out.resize(static_cast<size_t>(written));
+    return out;
+}
+
+} // namespace
+#endif
+
+MatrixEngine::MatrixEngine() : topology_(detectCpuTopology()) {
+#ifdef MATRIX_WITH_LLAMA
+    static std::once_flag init_once;
+    std::call_once(init_once, []() {
+        llama_backend_init();
+    });
+#endif
+}
+
+MatrixEngine::~MatrixEngine() {
+    unloadCold();
+}
+
+#ifdef MATRIX_WITH_LLAMA
+void MatrixEngine::freeContextLocked() {
+    if (ctx_ != nullptr) {
+        llama_free(ctx_);
+        ctx_ = nullptr;
+    }
+}
+
+void MatrixEngine::freeModelLocked() {
+    freeContextLocked();
+    if (model_ != nullptr) {
+        llama_model_free(model_);
+        model_ = nullptr;
+    }
+    if (model_fp_ != nullptr) {
+        std::fclose(model_fp_);
+        model_fp_ = nullptr;
+    }
+}
+
+bool MatrixEngine::ensureContextLocked(std::string* out_err) {
+    if (ctx_ != nullptr) return true;
+    if (model_ == nullptr) {
+        if (out_err) *out_err = "Modelo no cargado";
+        return false;
+    }
+
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx = static_cast<uint32_t>(config_.n_ctx);
+    cparams.n_batch = static_cast<uint32_t>(config_.n_batch);
+    cparams.n_ubatch = static_cast<uint32_t>(config_.n_ubatch);
+    cparams.n_seq_max = 1;
+    cparams.n_threads = topology_.recommended_gen_threads;
+    cparams.n_threads_batch = topology_.recommended_batch_threads;
+    cparams.flash_attn_type = config_.flash_attn
+        ? LLAMA_FLASH_ATTN_TYPE_ENABLED
+        : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    cparams.type_k = parseKvType(config_.kv_type);
+    cparams.type_v = parseKvType(config_.kv_type);
+    cparams.abort_callback = g_llama_abort_cb;
+    cparams.abort_callback_data = &cancel_flag_;
+    cparams.no_perf = true;
+
+    ctx_ = llama_init_from_model(model_, cparams);
+    if (ctx_ == nullptr) {
+        if (out_err) *out_err = "llama_init_from_model fallo (RAM/ctx insuficiente)";
+        return false;
+    }
+    return true;
+}
+#endif
+
+bool MatrixEngine::loadFromFd(int fd, bool take_ownership, const EngineConfig& cfg, std::string* out_err) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    cancel_flag_.store(true, std::memory_order_release);
+
+#ifdef MATRIX_WITH_LLAMA
+    freeModelLocked();
+    state_.store(EngineState::ColdUnloaded, std::memory_order_release);
+
+    ModelProbeResult p = probeModelFd(fd);
+    if (!p.ok) {
+        if (out_err) *out_err = p.error;
+        if (take_ownership && fd >= 0) ::close(fd);
+        return false;
+    }
+
+    int use_fd = take_ownership ? fd : ::dup(fd);
+    if (use_fd < 0) {
+        if (out_err) *out_err = "No se pudo duplicar el descriptor de archivo";
+        return false;
+    }
+    FILE* fp = ::fdopen(use_fd, "rb");
+    if (!fp) {
+        ::close(use_fd);
+        if (out_err) *out_err = "fdopen fallo sobre el descriptor del modelo";
+        return false;
+    }
+    if (::fseeko(fp, static_cast<off_t>(p.data_offset), SEEK_SET) != 0) {
+        std::fclose(fp);
+        if (out_err) *out_err = "fseeko al offset del asset fallo";
+        return false;
+    }
+
+    llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = cfg.use_vulkan ? 99 : 0;
+    mparams.use_extra_bufts = false; // equivalente a --no-repack (minima RAM privada)
+
+    llama_model* m = llama_model_load_from_file_ptr(fp, mparams);
+    if (!m) {
+        std::fclose(fp);
+        if (out_err) *out_err = "llama_model_load_from_file_ptr fallo";
+        return false;
+    }
+
+    model_fp_ = fp;
+    model_ = m;
+    probe_ = std::move(p);
+    config_ = cfg;
+
+    if (!ensureContextLocked(out_err)) {
+        freeModelLocked();
+        return false;
+    }
+
+    cancel_flag_.store(false, std::memory_order_release);
+    state_.store(EngineState::ReadyActive, std::memory_order_release);
+    return true;
+#else
+    mapped_.unmap();
+    state_.store(EngineState::ColdUnloaded, std::memory_order_release);
+
+    ModelProbeResult p;
+    if (!mapped_.mapFromFd(fd, take_ownership, &p)) {
+        if (out_err) *out_err = p.error;
+        return false;
+    }
+    probe_ = std::move(p);
+    config_ = cfg;
+    cancel_flag_.store(false, std::memory_order_release);
+    state_.store(EngineState::ReadyActive, std::memory_order_release);
+    return true;
+#endif
+}
+
+bool MatrixEngine::generateStream(const std::string& prompt, const StreamCallbacks& cb) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    cancel_flag_.store(false, std::memory_order_release);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    bool got_first = false;
+    double ttft_ms = 0.0;
+    int32_t prompt_tokens = 0;
+    int32_t gen_tokens = 0;
+
+    ThinkStreamParser parser(
+        [&](const std::string& t) {
+            if (!got_first) {
+                got_first = true;
+                ttft_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t0).count();
+            }
+            if (cb.on_thinking) cb.on_thinking(t);
+        },
+        [&](const std::string& c) {
+            if (!got_first) {
+                got_first = true;
+                ttft_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t0).count();
+            }
+            if (cb.on_content) cb.on_content(c);
+        }
+    );
+
+#ifdef MATRIX_WITH_LLAMA
+    if (model_ == nullptr) {
+        if (cb.on_error) cb.on_error("Ningun modelo montado en memoria");
+        return false;
+    }
+    std::string ctx_err;
+    if (!ensureContextLocked(&ctx_err)) {
+        if (cb.on_error) cb.on_error(ctx_err);
+        return false;
+    }
+
+    state_.store(EngineState::Generating, std::memory_order_release);
+    llama_memory_clear(llama_get_memory(ctx_), true);
+
+    const llama_vocab* vocab = llama_model_get_vocab(model_);
+    const std::string formatted = formatChatPrompt(model_, prompt);
+    const bool add_bos = llama_vocab_get_add_bos(vocab);
+
+    int32_t n_tok = -llama_tokenize(
+        vocab, formatted.c_str(), static_cast<int32_t>(formatted.size()),
+        nullptr, 0, add_bos, true);
+    if (n_tok <= 0) {
+        state_.store(EngineState::ReadyActive, std::memory_order_release);
+        if (cb.on_error) cb.on_error("Error tokenizando el prompt");
+        return false;
+    }
+
+    std::vector<llama_token> tokens(static_cast<size_t>(n_tok));
+    if (llama_tokenize(vocab, formatted.c_str(), static_cast<int32_t>(formatted.size()),
+                       tokens.data(), n_tok, add_bos, true) < 0) {
+        state_.store(EngineState::ReadyActive, std::memory_order_release);
+        if (cb.on_error) cb.on_error("Error en llama_tokenize");
+        return false;
+    }
+    prompt_tokens = n_tok;
+
+    // Prefill en bloques de n_ubatch (128) para cancelar rapido y controlar RAM
+    const int32_t chunk_sz = std::max(1, config_.n_ubatch);
+    for (int32_t i = 0; i < n_tok; i += chunk_sz) {
+        if (cancel_flag_.load(std::memory_order_acquire)) break;
+        const int32_t n_cur = std::min(chunk_sz, n_tok - i);
+        llama_batch batch = llama_batch_get_one(tokens.data() + i, n_cur);
+        if (llama_decode(ctx_, batch) != 0) {
+            break;
+        }
+    }
+
+    auto sparams = llama_sampler_chain_default_params();
+    llama_sampler* smpl = llama_sampler_chain_init(sparams);
+    llama_sampler_chain_add(smpl, llama_sampler_init_top_k(40));
+    llama_sampler_chain_add(smpl, llama_sampler_init_top_p(0.9f, 1));
+    llama_sampler_chain_add(smpl, llama_sampler_init_temp(config_.temperature));
+    llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+
+    char piece_buf[256];
+    const int32_t max_gen = std::max(1, config_.max_tokens);
+    for (int32_t step = 0; step < max_gen; ++step) {
+        if (cancel_flag_.load(std::memory_order_acquire)) break;
+        const llama_token tok = llama_sampler_sample(smpl, ctx_, -1);
+        if (llama_vocab_is_eog(vocab, tok)) break;
+
+        int32_t n_ch = llama_token_to_piece(vocab, tok, piece_buf, sizeof(piece_buf), 0, true);
+        if (n_ch > 0) {
+            parser.feedContent(std::string(piece_buf, static_cast<size_t>(n_ch)));
+        }
+        ++gen_tokens;
+
+        llama_token next = tok;
+        llama_batch next_batch = llama_batch_get_one(&next, 1);
+        if (llama_decode(ctx_, next_batch) != 0) {
+            break;
+        }
+    }
+    llama_sampler_free(smpl);
+    parser.flush();
+#else
+    if (!mapped_.isMapped()) {
+        if (cb.on_error) cb.on_error("Ningun modelo montado en memoria");
+        return false;
+    }
+    state_.store(EngineState::Generating, std::memory_order_release);
+    prompt_tokens = static_cast<int32_t>(prompt.size() / 4 + 1);
+    const std::string demo_chunks[] = {
+        "<thi", "nk>Modelo zero-copy montado (",
+        probe_.entry_name, ", ",
+        std::to_string(probe_.tensor_count),
+        " tensores, ", topology_.summary, ").</thi", "nk>\n",
+        "Motor nativo MatrixSinergy listo. Recibido: ", prompt
+    };
+    for (const auto& ch : demo_chunks) {
+        if (cancel_flag_.load(std::memory_order_acquire)) break;
+        parser.feedContent(ch);
+        ++gen_tokens;
+    }
+    parser.flush();
+#endif
+
+    const double total_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+
+    GenerationMetrics m;
+    m.ttft_ms = ttft_ms;
+    m.total_ms = total_ms;
+    m.prompt_tokens = prompt_tokens;
+    m.generated_tokens = gen_tokens;
+    m.tokens_per_sec = total_ms > 1.0 ? (gen_tokens * 1000.0 / total_ms) : 0.0;
+    m.cancelled = cancel_flag_.load(std::memory_order_acquire);
+
+    state_.store(EngineState::ReadyActive, std::memory_order_release);
+    if (cb.on_complete) cb.on_complete(m);
+    return !m.cancelled;
+}
+
+void MatrixEngine::cancelGeneration() {
+    cancel_flag_.store(true, std::memory_order_release);
+}
+
+void MatrixEngine::sleepIdle() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    cancel_flag_.store(true, std::memory_order_release);
+#ifdef MATRIX_WITH_LLAMA
+    freeContextLocked();
+    if (model_ != nullptr) {
+        state_.store(EngineState::IdleSleeping, std::memory_order_release);
+    }
+#else
+    if (mapped_.isMapped()) {
+        state_.store(EngineState::IdleSleeping, std::memory_order_release);
+    }
+#endif
+}
+
+void MatrixEngine::unloadCold() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    cancel_flag_.store(true, std::memory_order_release);
+#ifdef MATRIX_WITH_LLAMA
+    freeModelLocked();
+#else
+    mapped_.unmap();
+#endif
+    state_.store(EngineState::ColdUnloaded, std::memory_order_release);
+}
+
+} // namespace matrix

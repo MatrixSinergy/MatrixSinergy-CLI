@@ -1,0 +1,89 @@
+package com.matrixsinergy.app
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.net.Uri
+import android.os.Bundle
+import android.os.IBinder
+import android.provider.OpenableColumns
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.core.content.ContextCompat
+import com.matrixsinergy.app.service.ModelOrchestratorService
+import com.matrixsinergy.app.ui.ChatScreen
+import com.matrixsinergy.app.ui.ChatViewModel
+import com.matrixsinergy.app.ui.theme.MatrixTheme
+
+class MainActivity : ComponentActivity() {
+
+    private val vm: ChatViewModel by viewModels()
+    private var bound = false
+
+    private val connection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            val binder = service as? ModelOrchestratorService.LocalBinder ?: return
+            vm.attachService(binder.getService())
+            bound = true
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            bound = false
+        }
+    }
+
+    private val pickModelLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            try {
+                contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_: SecurityException) {
+            }
+            vm.loadModel(this, uri, queryDisplayName(uri))
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        val svcIntent = Intent(this, ModelOrchestratorService::class.java)
+        ContextCompat.startForegroundService(this, svcIntent)
+        bindService(svcIntent, connection, Context.BIND_AUTO_CREATE)
+
+        setContent {
+            MatrixTheme {
+                ChatScreen(
+                    vm = vm,
+                    onPickModel = {
+                        pickModelLauncher.launch(arrayOf("*/*"))
+                    }
+                )
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        if (bound) {
+            unbindService(connection)
+            bound = false
+        }
+        super.onDestroy()
+    }
+
+    private fun queryDisplayName(uri: Uri): String {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) return c.getString(idx) ?: "modelo"
+            }
+        }
+        return uri.lastPathSegment ?: "modelo"
+    }
+}
