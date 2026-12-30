@@ -44,8 +44,33 @@ elseif (EXISTS "${LLAMA_DIR}/CMakeLists.txt")
     endif()
     if (MATRIX_ENABLE_VULKAN)
         set(GGML_VULKAN ON CACHE BOOL "" FORCE)
+        if (ANDROID)
+            include(FetchContent)
+            FetchContent_Declare(
+                vulkan_headers
+                URL https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.304.tar.gz
+                SOURCE_SUBDIR unused
+            )
+            FetchContent_Declare(
+                vulkan_hpp
+                URL https://github.com/KhronosGroup/Vulkan-Hpp/archive/refs/tags/v1.4.304.tar.gz
+                SOURCE_SUBDIR unused
+            )
+            FetchContent_MakeAvailable(vulkan_headers vulkan_hpp)
+            set(Vulkan_INCLUDE_DIR "${vulkan_headers_SOURCE_DIR}/include" CACHE PATH "" FORCE)
+            include_directories(BEFORE
+                "${vulkan_hpp_SOURCE_DIR}"
+                "${vulkan_headers_SOURCE_DIR}/include"
+            )
+        endif()
     endif()
     add_subdirectory("${LLAMA_DIR}" "${CMAKE_BINARY_DIR}/llama_build")
+    if (ANDROID AND MATRIX_ENABLE_VULKAN AND TARGET ggml-vulkan)
+        target_include_directories(ggml-vulkan BEFORE PRIVATE
+            "${vulkan_hpp_SOURCE_DIR}"
+            "${vulkan_headers_SOURCE_DIR}/include"
+        )
+    endif()
     target_compile_definitions(matrix_core PUBLIC MATRIX_WITH_LLAMA=1)
     target_link_libraries(matrix_core PUBLIC llama ggml)
 endif()
