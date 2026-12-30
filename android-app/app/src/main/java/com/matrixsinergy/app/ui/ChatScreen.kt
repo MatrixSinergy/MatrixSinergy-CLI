@@ -31,6 +31,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.FolderOpen
@@ -105,6 +106,7 @@ fun ChatScreen(
     vm: ChatViewModel,
     onPickModel: () -> Unit,
     onPickGgufToPack: () -> Unit,
+    onRequestBatteryUnrestricted: () -> Unit,
 ) {
     val state by vm.uiState.collectAsState()
     var input by remember { mutableStateOf("") }
@@ -127,10 +129,13 @@ fun ChatScreen(
                 onPickModel = onPickModel,
                 onNewChat = { vm.newChat() },
                 onOpenAssets = {
-                    vm.refreshLocalData()
+                    vm.refreshSystemStatus()
                     showAssets = true
                 },
-                onOpenSettings = { showSettings = true }
+                onOpenSettings = {
+                    vm.refreshSystemStatus()
+                    showSettings = true
+                }
             )
         },
         bottomBar = {
@@ -153,10 +158,9 @@ fun ChatScreen(
                 .padding(padding),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // Barra seria y determinada de progreso (0% -> 100%) al cargar modelo o crear .pak
             if (state.isLoadingModel || state.isPackingAsset) {
                 ProgressBannerCard(
-                    title = if (state.isLoadingModel) "Cargando modelo" else "Creando Asset Pack (.pak 4KB)",
+                    title = if (state.isLoadingModel) "Montando Asset Zero-Copy" else "Creando Asset Pack (.pak 4KB)",
                     stage = if (state.isLoadingModel) state.loadStage else state.packStage,
                     progress = if (state.isLoadingModel) state.loadProgress else state.packProgress,
                     canCancel = state.isLoadingModel,
@@ -168,8 +172,9 @@ fun ChatScreen(
                 WelcomeHero(
                     state = state,
                     onPickModel = onPickModel,
+                    onCreatePack = onPickGgufToPack,
                     onOpenAssets = {
-                        vm.refreshLocalData()
+                        vm.refreshSystemStatus()
                         showAssets = true
                     },
                     onSelectPreset = { vm.selectPreset(it) },
@@ -198,10 +203,11 @@ fun ChatScreen(
             containerColor = MatrixSurface,
             contentColor = MatrixText,
         ) {
-            EngineSettingsSheet(
+            AssetSettingsSheet(
                 state = state,
                 onSelectPreset = { vm.selectPreset(it) },
                 onUpdateSettings = { vm.updateSettings(it) },
+                onRequestBatteryUnrestricted = onRequestBatteryUnrestricted,
                 onPickModel = {
                     showSettings = false
                     onPickModel()
@@ -266,17 +272,8 @@ private fun ProgressBannerCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "$title · $pct%",
-                        color = MatrixAccent,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = stage.ifBlank { "Procesando..." },
-                        color = MatrixMuted,
-                        fontSize = 11.sp
-                    )
+                    Text("$title · $pct%", color = MatrixAccent, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    Text(stage.ifBlank { "Procesando..." }, color = MatrixMuted, fontSize = 11.sp)
                 }
                 if (canCancel) {
                     OutlinedButton(
@@ -291,10 +288,7 @@ private fun ProgressBannerCard(
             Spacer(Modifier.height(10.dp))
             LinearProgressIndicator(
                 progress = { progress.coerceIn(0f, 1f) },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(6.dp)
-                    .clip(RoundedCornerShape(4.dp)),
+                modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(4.dp)),
                 color = MatrixAccent,
                 trackColor = MatrixBorder,
             )
@@ -319,21 +313,13 @@ private fun TopHeaderBar(
     Surface(color = MatrixSurface, shadowElevation = 2.dp) {
         Column(modifier = Modifier.statusBarsPadding()) {
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.weight(1f)
-                ) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                     Box(
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(MatrixUserBubble),
+                        modifier = Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)).background(MatrixUserBubble),
                         contentAlignment = Alignment.Center
                     ) {
                         Text("M", color = MatrixAccent, fontWeight = FontWeight.ExtraBold, fontSize = 18.sp)
@@ -348,8 +334,7 @@ private fun TopHeaderBar(
                             Text(
                                 text = if (state.settings.enableThinking) "Think ON" else "Directo",
                                 color = if (state.settings.enableThinking) MatrixAccent else MatrixMuted,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Medium
+                                fontSize = 10.sp
                             )
                         }
                         Surface(
@@ -360,7 +345,7 @@ private fun TopHeaderBar(
                             modifier = Modifier.padding(top = 3.dp)
                         ) {
                             Text(
-                                text = state.activeModel?.displayName ?: "Montar .gguf / .pak",
+                                text = state.activeModel?.displayName ?: "Montar Asset (.pak / .gguf)",
                                 color = if (state.activeModel != null) MatrixAccent else MatrixMuted,
                                 fontSize = 11.sp,
                                 maxLines = 1,
@@ -381,7 +366,7 @@ private fun TopHeaderBar(
                         }
                     }
                     IconButton(onClick = onOpenSettings) {
-                        Icon(Icons.Rounded.Tune, contentDescription = "Motor y Controles", tint = MatrixAccent)
+                        Icon(Icons.Rounded.Tune, contentDescription = "Ajustes Asset", tint = MatrixAccent)
                     }
                 }
             }
@@ -394,6 +379,7 @@ private fun TopHeaderBar(
 private fun WelcomeHero(
     state: ChatUiState,
     onPickModel: () -> Unit,
+    onCreatePack: () -> Unit,
     onOpenAssets: () -> Unit,
     onSelectPreset: (PerfPreset) -> Unit,
 ) {
@@ -413,16 +399,16 @@ private fun WelcomeHero(
             Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = MatrixAccent, modifier = Modifier.size(32.dp))
         }
         Spacer(Modifier.height(14.dp))
-        Text("Motor IA Universal Zero-Copy", color = MatrixText, fontSize = 21.sp, fontWeight = FontWeight.Bold)
+        Text("Asset Engine Zero-Copy", color = MatrixText, fontSize = 21.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(6.dp))
         Text(
-            text = "Compatible con cualquier .gguf o .pak y todas sus cuantizaciones (Q2–Q8, K/I-quants, F16). Despacho CPU ARM64 automático + Repack L1/L2.",
+            text = "Perfil optimizado igual al CLI Termux (--no-repack · KV q4_0 · flash-attn · poll=0). Mínima RAM privada y cero Swap.",
             color = MatrixMuted,
             fontSize = 13.sp,
             lineHeight = 19.sp
         )
 
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(14.dp))
         Card(
             modifier = Modifier.fillMaxWidth(),
             colors = CardDefaults.cardColors(containerColor = MatrixCard),
@@ -433,7 +419,12 @@ private fun WelcomeHero(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Rounded.Memory, contentDescription = null, tint = MatrixAccent, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Hardware y estado", color = MatrixText, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        text = state.ramSummary.ifBlank { "Recursos del sistema" },
+                        color = MatrixText,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
                 }
                 Spacer(Modifier.height(6.dp))
                 Text(state.topology, color = MatrixMuted, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
@@ -447,7 +438,7 @@ private fun WelcomeHero(
             }
         }
 
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(12.dp))
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             PerfPreset.entries.forEach { preset ->
                 FilterChip(
@@ -471,7 +462,7 @@ private fun WelcomeHero(
             }
         }
 
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(14.dp))
         Button(
             onClick = onPickModel,
             enabled = !state.isLoadingModel && !state.isPackingAsset,
@@ -481,27 +472,36 @@ private fun WelcomeHero(
         ) {
             Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = MatrixBg)
             Spacer(Modifier.width(8.dp))
-            Text(
-                text = if (state.activeModel != null) "Cambiar modelo (.gguf / .pak)" else "Montar modelo (.gguf / .pak)",
-                color = MatrixBg,
-                fontWeight = FontWeight.Bold
-            )
+            Text("Montar directo (.pak / .gguf)", color = MatrixBg, fontWeight = FontWeight.Bold)
         }
 
         Spacer(Modifier.height(10.dp))
         OutlinedButton(
-            onClick = onOpenAssets,
-            modifier = Modifier.fillMaxWidth().height(44.dp),
+            onClick = onCreatePack,
+            enabled = !state.isLoadingModel && !state.isPackingAsset,
+            modifier = Modifier.fillMaxWidth().height(46.dp),
             shape = RoundedCornerShape(14.dp),
-            border = BorderStroke(1.dp, MatrixBorder)
+            border = BorderStroke(1.dp, MatrixAccent)
         ) {
             Icon(Icons.Rounded.Archive, contentDescription = null, tint = MatrixAccent, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(8.dp))
-            Text(
-                text = "Asset Packs (${state.assetPacks.size}) · Chats (${state.savedChats.size})",
-                color = MatrixText,
-                fontSize = 13.sp
-            )
+            Text("Crear Asset Pack (.gguf → .pak 4KB) y montar", color = MatrixAccent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        }
+
+        if (state.assetPacks.isNotEmpty() || state.savedChats.isNotEmpty()) {
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(
+                onClick = onOpenAssets,
+                modifier = Modifier.fillMaxWidth().height(42.dp),
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, MatrixBorder)
+            ) {
+                Text(
+                    text = "Ver Asset Packs (${state.assetPacks.size}) · Chats (${state.savedChats.size})",
+                    color = MatrixText,
+                    fontSize = 12.sp
+                )
+            }
         }
     }
 }
@@ -690,10 +690,11 @@ private fun InputDock(
 }
 
 @Composable
-private fun EngineSettingsSheet(
+private fun AssetSettingsSheet(
     state: ChatUiState,
     onSelectPreset: (PerfPreset) -> Unit,
     onUpdateSettings: ((EngineSettings) -> EngineSettings) -> Unit,
+    onRequestBatteryUnrestricted: () -> Unit,
     onPickModel: () -> Unit,
     onIdleSleep: () -> Unit,
     onColdSleep: () -> Unit,
@@ -706,95 +707,82 @@ private fun EngineSettingsSheet(
             .padding(horizontal = 20.dp, vertical = 8.dp)
             .navigationBarsPadding()
     ) {
-        Text("Motor y Controles Avanzados", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = MatrixText)
-        Spacer(Modifier.height(10.dp))
+        Text("Ajustes compatibles con Asset", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = MatrixText)
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = "Motor bloqueado en zero-copy (--no-repack · KV q4_0 · flash-attn · poll=0) para máxima fluidez.",
+            color = MatrixMuted,
+            fontSize = 11.sp
+        )
 
-        // Switch Thinking ON/OFF (en vivo)
+        Spacer(Modifier.height(12.dp))
         SettingSwitchRow(
             title = "Razonamiento (Thinking)",
-            subtitle = "Activa/oculta bloque <think> en vivo",
+            subtitle = "Activa/oculta el bloque <think> en vivo",
             checked = s.enableThinking,
             onCheckedChange = { on -> onUpdateSettings { it.copy(enableThinking = on) } }
         )
 
-        // Switch Repack L1/L2 (estilo texture-tiling de motores de videojuegos)
-        SettingSwitchRow(
-            title = "Repack L1/L2 NEON (Velocidad)",
-            subtitle = "Reordena bloques cuantizados (+1.5x–2.5x vel. al montar)",
-            checked = s.repackWeights,
-            onCheckedChange = { on -> onUpdateSettings { it.copy(repackWeights = on) } }
-        )
-
         Spacer(Modifier.height(8.dp))
-        Text("Contexto (al montar)", color = MatrixMuted, fontSize = 12.sp)
+        Text("Ventana de contexto (al montar)", color = MatrixMuted, fontSize = 12.sp)
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf(2048, 4096, 8192).forEach { ctx ->
+            PerfPreset.entries.forEach { preset ->
                 FilterChip(
-                    selected = s.nCtx == ctx,
-                    onClick = { onUpdateSettings { it.copy(nCtx = ctx) } },
-                    label = { Text("${ctx / 1024}K", fontSize = 12.sp) },
-                    modifier = Modifier.weight(1f)
-                )
-            }
-        }
-
-        Spacer(Modifier.height(6.dp))
-        Text("KV-Cache (memoria vs precisión)", color = MatrixMuted, fontSize = 12.sp)
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf("q4_0", "q8_0", "f16").forEach { kv ->
-                FilterChip(
-                    selected = s.kvType == kv,
-                    onClick = { onUpdateSettings { it.copy(kvType = kv) } },
-                    label = { Text(kv.uppercase(), fontSize = 12.sp) },
-                    modifier = Modifier.weight(1f)
-                )
-            }
-        }
-
-        Spacer(Modifier.height(6.dp))
-        Text("Hilos CPU generación (0 = Auto big.LITTLE)", color = MatrixMuted, fontSize = 12.sp)
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf(0, 2, 4, 6).forEach { th ->
-                FilterChip(
-                    selected = s.threadsOverride == th,
-                    onClick = { onUpdateSettings { it.copy(threadsOverride = th) } },
-                    label = { Text(if (th == 0) "Auto" else "$th", fontSize = 12.sp) },
+                    selected = s.preset == preset,
+                    onClick = { onSelectPreset(preset) },
+                    label = { Text(preset.title, fontSize = 12.sp) },
                     modifier = Modifier.weight(1f)
                 )
             }
         }
 
         Spacer(Modifier.height(10.dp))
-        SliderRow("Temperatura", "%.2f".format(s.temperature), s.temperature, 0.0f..1.2f) { v ->
+        SliderRow("Temperatura", "%.2f".format(s.temperature), s.temperature, 0.0f..1.0f) { v ->
             onUpdateSettings { it.copy(temperature = v) }
-        }
-        SliderRow("Top-P", "%.2f".format(s.topP), s.topP, 0.1f..1.0f) { v ->
-            onUpdateSettings { it.copy(topP = v) }
-        }
-        SliderRow("Top-K", "${s.topK}", s.topK.toFloat(), 1f..100f) { v ->
-            onUpdateSettings { it.copy(topK = v.toInt()) }
-        }
-        SliderRow("Repeat Penalty", "%.2f".format(s.repeatPenalty), s.repeatPenalty, 1.0f..1.4f) { v ->
-            onUpdateSettings { it.copy(repeatPenalty = v) }
         }
         SliderRow("Max Tokens", "${s.maxTokens}", s.maxTokens.toFloat(), 128f..2048f) { v ->
             onUpdateSettings { it.copy(maxTokens = (v.toInt() / 64) * 64) }
         }
 
-        Spacer(Modifier.height(8.dp))
-        OutlinedTextField(
-            value = s.systemPrompt,
-            onValueChange = { txt -> onUpdateSettings { it.copy(systemPrompt = txt) } },
-            label = { Text("System Prompt", color = MatrixMuted) },
-            modifier = Modifier.fillMaxWidth(),
-            maxLines = 3,
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = MatrixAccent,
-                unfocusedBorderColor = MatrixBorder,
-                focusedTextColor = MatrixText,
-                unfocusedTextColor = MatrixText,
-            )
-        )
+        Spacer(Modifier.height(10.dp))
+        // Supervivencia oficial Android (sin permisos falsos)
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MatrixCard),
+            border = BorderStroke(1.dp, MatrixBorder),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier.padding(12.dp).fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (state.batteryUnrestricted) "Batería: Sin restricciones" else "Supervivencia en segundo plano",
+                        color = if (state.batteryUnrestricted) MatrixAccent else MatrixText,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = state.ramSummary.ifBlank { "Evita que Android frene la CPU al generar" },
+                        color = MatrixMuted,
+                        fontSize = 11.sp
+                    )
+                }
+                if (!state.batteryUnrestricted) {
+                    OutlinedButton(
+                        onClick = onRequestBatteryUnrestricted,
+                        border = BorderStroke(1.dp, MatrixAccent),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Icon(Icons.Rounded.BatteryChargingFull, contentDescription = null, tint = MatrixAccent, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Activar", color = MatrixAccent, fontSize = 11.sp)
+                    }
+                }
+            }
+        }
 
         Spacer(Modifier.height(14.dp))
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -857,13 +845,13 @@ private fun AssetPacksAndChatsSheet(
         ) {
             Icon(Icons.Rounded.Archive, contentDescription = null, tint = MatrixBg)
             Spacer(Modifier.width(8.dp))
-            Text("Empaquetar .gguf → .pak (4KB)", color = MatrixBg, fontWeight = FontWeight.Bold)
+            Text("Crear .pak (4KB) desde .gguf y montar", color = MatrixBg, fontWeight = FontWeight.Bold)
         }
 
         Spacer(Modifier.height(10.dp))
         if (state.assetPacks.isEmpty()) {
             Text(
-                text = "Aún no has creado Asset Packs locales. Al pulsar el botón de arriba se guardarán en la carpeta Android/data de la app.",
+                text = "Aún no hay Asset Packs creados. Al pulsar arriba se genera un .pak alineado a 4KB dentro de Android/data/com.matrixsinergy.app/files/assetpacks/ y se monta automáticamente.",
                 color = MatrixMuted,
                 fontSize = 12.sp
             )
@@ -883,7 +871,7 @@ private fun AssetPacksAndChatsSheet(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(pack.name + ".pak", color = MatrixAccent, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                            Text("${pack.sizeBytes / (1024 * 1024)} MB · Toca para montar", color = MatrixMuted, fontSize = 11.sp)
+                            Text("${pack.sizeBytes / (1024 * 1024)} MB · Toca para montar zero-copy", color = MatrixMuted, fontSize = 11.sp)
                         }
                         IconButton(onClick = { onDeletePack(pack) }) {
                             Icon(Icons.Rounded.Delete, contentDescription = "Borrar", tint = MatrixError, modifier = Modifier.size(18.dp))
@@ -900,7 +888,7 @@ private fun AssetPacksAndChatsSheet(
         Text("Chats guardados por modelo (${state.savedChats.size})", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = MatrixText)
         Spacer(Modifier.height(6.dp))
         if (state.savedChats.isEmpty()) {
-            Text("Cada modelo guarda automáticamente su propio historial al chatear.", color = MatrixMuted, fontSize = 12.sp)
+            Text("Cada modelo guarda y restaura su propio historial automáticamente.", color = MatrixMuted, fontSize = 12.sp)
         } else {
             state.savedChats.forEach { c ->
                 Surface(

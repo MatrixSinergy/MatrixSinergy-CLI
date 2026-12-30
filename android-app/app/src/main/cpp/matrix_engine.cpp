@@ -354,19 +354,14 @@ bool MatrixEngine::loadFromFd(
         llama_model_params mparams = llama_model_default_params();
         mparams.devices = cpu_only_devs[0] ? cpu_only_devs : nullptr;
         mparams.n_gpu_layers = 0;
-        mparams.use_extra_bufts = use_repack; // true = repack L1/L2 NEON (mas rapido), false = minima RAM
+        // Zero-copy Asset Pack estricto (--no-repack): mantiene el modelo en RssFile paginable sin Swap
+        mparams.use_extra_bufts = use_repack;
         mparams.progress_callback = g_llama_progress_cb;
         mparams.progress_callback_user_data = &prog_bridge;
         return llama_model_load_from_file_ptr(fp, mparams);
     };
 
-    llama_model* m = tryLoad(cfg.repack_weights);
-    if (!m && cfg.repack_weights && !cancel_flag_.load(std::memory_order_acquire)) {
-        MLOGE("Carga con repack L1/L2 fallo (RAM justa); reintentando en modo zero-copy puro...");
-        if (on_progress) on_progress(0.15f, "Reintentando en modo bajo consumo de RAM...");
-        prog_bridge.last_reported = -1.0f;
-        m = tryLoad(false);
-    }
+    llama_model* m = tryLoad(false);
 
     if (!m) {
         std::fclose(fp);

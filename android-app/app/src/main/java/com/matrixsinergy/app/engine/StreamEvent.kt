@@ -33,24 +33,27 @@ enum class PerfPreset(
     val nCtx: Int,
     val nBatch: Int,
     val nUbatch: Int,
-    val repackWeights: Boolean,
-    val kvType: String,
 ) {
-    ECO("Eco", "4 GB RAM · 2K ctx · Zero-copy puro", 2048, 256, 64, false, "q4_0"),
-    BALANCED("Balanceado", "4K ctx · Repack L1/L2 NEON", 4096, 512, 128, true, "q4_0"),
-    PRO("Pro 8K", "8K ctx · Repack L1/L2 NEON", 8192, 512, 128, true, "q4_0"),
+    ECO("2K · Eco", "4 GB RAM (CAT S52) · Zero-copy Asset", 2048, 256, 64),
+    BALANCED("4K · Asset", "6 GB RAM · Zero-copy Asset", 4096, 512, 128),
+    PRO("8K · Largo", "Sesiones largas · Zero-copy Asset", 8192, 512, 128),
 }
 
+/**
+ * Solo expone ajustes 100% compatibles con el sistema Asset Zero-Copy:
+ * internamente el motor SIEMPRE aplica --no-repack, KV q4_0, flash_attn,
+ * -b 512 -ub 128, poll=0 y afinidad big.LITTLE (exactamente igual al CLI Termux).
+ */
 data class EngineSettings(
     val preset: PerfPreset = PerfPreset.BALANCED,
     val nCtx: Int = 4096,
     val nBatch: Int = 512,
     val nUbatch: Int = 128,
-    val threadsOverride: Int = 0, // 0 = auto big.LITTLE
-    val repackWeights: Boolean = true,
+    val threadsOverride: Int = 0,
+    val repackWeights: Boolean = false,
     val enableThinking: Boolean = true,
     val kvType: String = "q4_0",
-    val temperature: Float = 0.25f,
+    val temperature: Float = 0.20f,
     val topP: Float = 0.90f,
     val topK: Int = 40,
     val repeatPenalty: Float = 1.10f,
@@ -67,5 +70,5 @@ data class ModelDescriptor(
     val ggufVersion: Int = 3,
     val isPak: Boolean = false,
     val nCtx: Int = 4096,
-    val repackWeights: Boolean = true,
+    val repackWeights: Boolean = false,
 )

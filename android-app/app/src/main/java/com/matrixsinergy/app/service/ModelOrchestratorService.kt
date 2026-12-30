@@ -12,9 +12,11 @@ import android.content.pm.ServiceInfo
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.matrixsinergy.app.R
+import com.matrixsinergy.app.engine.EngineHolder
 import com.matrixsinergy.app.engine.EngineState
 import com.matrixsinergy.app.engine.NativeEngine
 import kotlinx.coroutines.CoroutineScope
@@ -26,10 +28,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
- * Orquestador nativo de 2 niveles en ForegroundService (Android 8 - 15+):
- *  - Inicializa backends dinamicos ggml (Vulkan GPU + variante CPU optima)
- *  - Nivel 1 (Idle Sleep): libera buffers KV tras inactividad corta
- *  - Nivel 2 (Cold Sleep / onTrimMemory): descarga modelo (~20 MB totales) evitando LMK
+ * Servicio de supervivencia nativo (ForegroundService + PARTIAL_WAKE_LOCK + onTrimMemory):
+ *  - Mantiene prioridad alta de proceso Android sin permisos invasivos
+ *  - Adquiere WakeLock de CPU solo mientras carga o genera texto
+ *  - Orquesta reposo en 2 niveles (Nivel 1: Idle Sleep / Nivel 2: Cold Unload)
  */
 class ModelOrchestratorService : Service() {
 
@@ -50,13 +52,13 @@ class ModelOrchestratorService : Service() {
     private val binder = LocalBinder()
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var watchdogJob: Job? = null
+    private var wakeLock: PowerManager.WakeLock? = null
 
     @Volatile
     private var lastActivityMs: Long = System.currentTimeMillis()
 
-    val engine: NativeEngine by lazy {
-        NativeEngine().also { it.init(applicationContext) }
-    }
+    val engine: NativeEngine
+        get() = EngineHolder.get(applicationContext)
 
     override fun onCreate() {
         super.onCreate()
@@ -66,15 +68,17 @@ class ModelOrchestratorService : Service() {
         } else {
             0
         }
-        ServiceCompat.startForeground(
-            this,
-            NOTIF_ID,
-            buildNotification("Listo · Nivel 2 (Frío)"),
-            fgsType
-        )
-        // Inicializar backends en segundo plano para no bloquear el hilo UI
+        try {
+            ServiceCompat.startForeground(
+                this,
+                NOTIF_ID,
+                buildNotification("Asset Engine listo · Nivel 2"),
+                fgsType
+            )
+        } catch (_: Exception) {
+        }
         serviceScope.launch(Dispatchers.IO) {
-            engine
+            EngineHolder.get(applicationContext)
         }
         startWatchdog()
     }
@@ -83,13 +87,40 @@ class ModelOrchestratorService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_STOP_GEN -> engine.cancel()
+            ACTION_STOP_GEN -> {
+                engine.cancel()
+                releaseWakeLock()
+            }
             ACTION_COLD_SLEEP -> {
                 engine.unloadCold()
+                releaseWakeLock()
                 updateNotification("Modelo descargado · Nivel 2 (Frío)")
             }
         }
         return START_STICKY
+    }
+
+    fun acquireWakeLock() {
+        try {
+            if (wakeLock == null) {
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MatrixSinergy::AssetEngine")
+                    .apply { setReferenceCounted(false) }
+            }
+            if (wakeLock?.isHeld == false) {
+                wakeLock?.acquire(15 * 60 * 1000L) // max 15 min por turno
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    fun releaseWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
+            }
+        } catch (_: Exception) {
+        }
     }
 
     fun touchActivity(statusText: String? = null) {
@@ -101,15 +132,18 @@ class ModelOrchestratorService : Service() {
         super.onTrimMemory(level)
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
             engine.unloadCold()
+            releaseWakeLock()
             updateNotification("Liberado por presión de RAM · Nivel 2")
         } else if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
             engine.sleepIdle()
+            releaseWakeLock()
             updateNotification("Reposo por memoria baja · Nivel 1")
         }
     }
 
     override fun onDestroy() {
         watchdogJob?.cancel()
+        releaseWakeLock()
         engine.unloadCold()
         serviceScope.cancel()
         super.onDestroy()
@@ -124,9 +158,11 @@ class ModelOrchestratorService : Service() {
                 val st = engine.getState()
                 if (st == EngineState.READY_ACTIVE && idleFor >= IDLE_SLEEP_MS) {
                     engine.sleepIdle()
+                    releaseWakeLock()
                     updateNotification("Reposo corto · Nivel 1")
                 } else if (st == EngineState.IDLE_SLEEPING && idleFor >= COLD_SLEEP_MS) {
                     engine.unloadCold()
+                    releaseWakeLock()
                     updateNotification("Descargado en frío · Nivel 2")
                 }
             }
@@ -138,7 +174,7 @@ class ModelOrchestratorService : Service() {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             val ch = NotificationChannel(
                 CHANNEL_ID,
-                "MatrixSinergy Motor IA",
+                "MatrixSinergy Motor Asset",
                 NotificationManager.IMPORTANCE_LOW
             )
             nm.createNotificationChannel(ch)
@@ -167,7 +203,7 @@ class ModelOrchestratorService : Service() {
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_matrix)
-            .setContentTitle("MatrixSinergy Engine")
+            .setContentTitle("MatrixSinergy Asset Engine")
             .setContentText(text)
             .setOngoing(true)
             .addAction(0, "Detener", stopIntent)

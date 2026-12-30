@@ -1,12 +1,16 @@
 package com.matrixsinergy.app.ui
 
+import android.app.ActivityManager
 import android.content.Context
 import android.net.Uri
+import android.os.PowerManager
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.matrixsinergy.app.engine.EngineHolder
 import com.matrixsinergy.app.engine.EngineSettings
 import com.matrixsinergy.app.engine.EngineState
 import com.matrixsinergy.app.engine.ModelDescriptor
+import com.matrixsinergy.app.engine.NativeEngine
 import com.matrixsinergy.app.engine.PerfPreset
 import com.matrixsinergy.app.engine.StreamEvent
 import com.matrixsinergy.app.service.ModelOrchestratorService
@@ -36,7 +40,9 @@ data class ChatMessage(
 )
 
 data class ChatUiState(
-    val topology: String = "Detectando CPU ARM64...",
+    val topology: String = "Inicializando motor Asset ARM64...",
+    val ramSummary: String = "",
+    val batteryUnrestricted: Boolean = false,
     val settings: EngineSettings = EngineSettings(),
     val activeModel: ModelDescriptor? = null,
     val engineState: EngineState = EngineState.COLD_UNLOADED,
@@ -65,25 +71,79 @@ class ChatViewModel : ViewModel() {
     private var uiFlushJob: Job? = null
     private var nextId = 1L
 
-    fun attachService(context: Context, svc: ModelOrchestratorService) {
-        appContext = context.applicationContext
-        service = svc
+    private fun engineOrNull(): NativeEngine? = appContext?.let { EngineHolder.get(it) }
+
+    fun initialize(context: Context) {
+        val ctx = context.applicationContext
+        appContext = ctx
         viewModelScope.launch {
-            val (topo, st, packs, dirPath, chats) = withContext(Dispatchers.IO) {
-                Quintuple(
-                    svc.engine.getTopologySummary(),
-                    svc.engine.getState(),
-                    AssetPackBuilder.listPacks(context),
-                    AssetPackBuilder.assetPackDir(context).absolutePath,
-                    ChatRepository.listChats(context),
+            val data = withContext(Dispatchers.IO) {
+                val eng = EngineHolder.get(ctx)
+                val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+                val mi = ActivityManager.MemoryInfo()
+                am.getMemoryInfo(mi)
+                val availMb = mi.availMem / (1024 * 1024)
+                val totalMb = mi.totalMem / (1024 * 1024)
+                val pm = ctx.getSystemService(Context.POWER_SERVICE) as PowerManager
+                val unrestricted = pm.isIgnoringBatteryOptimizations(ctx.packageName)
+                // Auto-seleccionar preset seguro segun RAM fisica (ej. 4GB CAT S52 -> Eco 2K)
+                val autoPreset = when {
+                    totalMb <= 4400 -> PerfPreset.ECO
+                    else -> PerfPreset.BALANCED
+                }
+                InitData(
+                    topology = eng.getTopologySummary(),
+                    state = eng.getState(),
+                    ramSummary = "RAM libre: $availMb MB / $totalMb MB",
+                    batteryUnrestricted = unrestricted,
+                    packs = AssetPackBuilder.listPacks(ctx),
+                    dirPath = AssetPackBuilder.assetPackDir(ctx).absolutePath,
+                    chats = ChatRepository.listChats(ctx),
+                    autoPreset = autoPreset,
                 )
             }
+            _uiState.update { cur ->
+                val usePreset = if (cur.activeModel == null) data.autoPreset else cur.settings.preset
+                cur.copy(
+                    topology = data.topology,
+                    engineState = data.state,
+                    ramSummary = data.ramSummary,
+                    batteryUnrestricted = data.batteryUnrestricted,
+                    assetPacks = data.packs,
+                    assetPackDirPath = data.dirPath,
+                    savedChats = data.chats,
+                    settings = cur.settings.copy(
+                        preset = usePreset,
+                        nCtx = usePreset.nCtx,
+                        nBatch = usePreset.nBatch,
+                        nUbatch = usePreset.nUbatch,
+                    )
+                )
+            }
+        }
+    }
+
+    fun attachService(svc: ModelOrchestratorService) {
+        service = svc
+    }
+
+    fun refreshSystemStatus() {
+        val ctx = appContext ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            val mi = ActivityManager.MemoryInfo()
+            am.getMemoryInfo(mi)
+            val availMb = mi.availMem / (1024 * 1024)
+            val totalMb = mi.totalMem / (1024 * 1024)
+            val pm = ctx.getSystemService(Context.POWER_SERVICE) as PowerManager
+            val unrestricted = pm.isIgnoringBatteryOptimizations(ctx.packageName)
+            val packs = AssetPackBuilder.listPacks(ctx)
+            val chats = ChatRepository.listChats(ctx)
             _uiState.update {
                 it.copy(
-                    topology = topo,
-                    engineState = st,
+                    ramSummary = "RAM libre: $availMb MB / $totalMb MB",
+                    batteryUnrestricted = unrestricted,
                     assetPacks = packs,
-                    assetPackDirPath = dirPath,
                     savedChats = chats,
                 )
             }
@@ -97,8 +157,6 @@ class ChatViewModel : ViewModel() {
                 nCtx = preset.nCtx,
                 nBatch = preset.nBatch,
                 nUbatch = preset.nUbatch,
-                repackWeights = preset.repackWeights,
-                kvType = preset.kvType,
             )
         }
     }
@@ -110,45 +168,42 @@ class ChatViewModel : ViewModel() {
             st.copy(settings = updated)
         }
         viewModelScope.launch(Dispatchers.IO) {
-            service?.engine?.updateRuntimeConfig(updated)
+            engineOrNull()?.updateRuntimeConfig(updated)
         }
     }
 
-    fun refreshLocalData() {
-        val ctx = appContext ?: return
-        viewModelScope.launch(Dispatchers.IO) {
-            val packs = AssetPackBuilder.listPacks(ctx)
-            val chats = ChatRepository.listChats(ctx)
-            _uiState.update { it.copy(assetPacks = packs, savedChats = chats) }
-        }
-    }
-
-    fun packGgufToAssetPack(context: Context, sourceUri: Uri, displayName: String) {
+    fun packAndMountGguf(context: Context, sourceUri: Uri, displayName: String) {
+        val ctx = context.applicationContext
+        appContext = ctx
         if (_uiState.value.isPackingAsset || _uiState.value.isLoadingModel) return
+        service?.acquireWakeLock()
         _uiState.update {
             it.copy(
                 isPackingAsset = true,
                 packProgress = 0.01f,
-                packStage = "Preparando Asset Pack...",
+                packStage = "Preparando Asset Pack 4KB...",
                 statusBanner = "Creando .pak en Android/data/.../assetpacks/",
             )
         }
         viewModelScope.launch {
-            val res = AssetPackBuilder.packGgufFromUri(context, sourceUri, displayName) { p, stage ->
+            val res = AssetPackBuilder.packGgufFromUri(ctx, sourceUri, displayName) { p, stage ->
                 _uiState.update { it.copy(packProgress = p, packStage = stage) }
             }
             res.onSuccess { pack ->
-                val packs = withContext(Dispatchers.IO) { AssetPackBuilder.listPacks(context) }
+                val packs = withContext(Dispatchers.IO) { AssetPackBuilder.listPacks(ctx) }
                 _uiState.update {
                     it.copy(
                         isPackingAsset = false,
                         packProgress = 1f,
                         packStage = "",
                         assetPacks = packs,
-                        statusBanner = "Asset Pack guardado: ${pack.file.name} (${pack.sizeBytes / (1024 * 1024)} MB)",
+                        statusBanner = "Asset Pack creado: ${pack.file.name}. Montando...",
                     )
                 }
+                // Auto-montar el Asset Pack recien creado en zero-copy
+                loadModelFromFile(pack.file)
             }.onFailure { err ->
+                service?.releaseWakeLock()
                 _uiState.update {
                     it.copy(
                         isPackingAsset = false,
@@ -172,54 +227,58 @@ class ChatViewModel : ViewModel() {
 
     fun loadModelFromFile(file: File) {
         val ctx = appContext ?: return
-        val svc = service ?: return
+        val eng = EngineHolder.get(ctx)
         if (_uiState.value.isLoadingModel) return
         persistCurrentChat()
+        service?.acquireWakeLock()
         val settings = _uiState.value.settings
         _uiState.update {
             it.copy(
                 isLoadingModel = true,
                 loadProgress = 0.02f,
-                loadStage = "Abriendo ${file.name}...",
-                statusBanner = "Montando ${file.name}...",
+                loadStage = "Montando Asset ${file.name}...",
+                statusBanner = "Montando ${file.name} (Zero-Copy)...",
             )
         }
         viewModelScope.launch {
-            val res = svc.engine.loadModelFromFile(file, settings) { p, stage ->
+            val res = eng.loadModelFromFile(file, settings) { p, stage ->
                 _uiState.update { it.copy(loadProgress = p, loadStage = stage) }
             }
-            handleLoadResult(ctx, svc, res)
+            handleLoadResult(ctx, eng, res)
         }
     }
 
     fun loadModel(context: Context, uri: Uri, displayName: String) {
-        val svc = service ?: return
+        val ctx = context.applicationContext
+        appContext = ctx
+        val eng = EngineHolder.get(ctx)
         if (_uiState.value.isLoadingModel) return
         persistCurrentChat()
+        service?.acquireWakeLock()
         val settings = _uiState.value.settings
         _uiState.update {
             it.copy(
                 isLoadingModel = true,
                 loadProgress = 0.02f,
                 loadStage = "Abriendo $displayName...",
-                statusBanner = "Montando $displayName...",
+                statusBanner = "Montando $displayName (Zero-Copy)...",
             )
         }
         viewModelScope.launch {
-            val res = svc.engine.loadModelFromUri(context, uri, displayName, settings) { p, stage ->
+            val res = eng.loadModelFromUri(ctx, uri, displayName, settings) { p, stage ->
                 _uiState.update { it.copy(loadProgress = p, loadStage = stage) }
             }
-            handleLoadResult(context, svc, res)
+            handleLoadResult(ctx, eng, res)
         }
     }
 
     private suspend fun handleLoadResult(
         context: Context,
-        svc: ModelOrchestratorService,
+        eng: NativeEngine,
         res: Result<ModelDescriptor>,
     ) {
+        service?.releaseWakeLock()
         res.onSuccess { desc ->
-            // Cargar el chat persistente propio de este modelo y sincronizarlo con el motor C++
             val savedMsgs = withContext(Dispatchers.IO) {
                 ChatRepository.loadChat(context, desc.displayName)
             }
@@ -228,11 +287,10 @@ class ChatViewModel : ViewModel() {
                 val pairs = savedMsgs.map { m ->
                     (if (m.isUser) "user" else "assistant") to m.content
                 }.filter { it.second.isNotBlank() }
-                svc.engine.setHistory(pairs)
+                eng.setHistory(pairs)
             }
-            val modeTag = if (desc.repackWeights) "Repack L1/L2" else "Zero-Copy"
-            val fmtTag = if (desc.isPak) ".pak 4KB" else "GGUF v${desc.ggufVersion}"
-            svc.touchActivity("${desc.displayName} · ctx ${desc.nCtx}")
+            val fmtTag = if (desc.isPak) "Asset .pak 4KB" else "GGUF Zero-Copy"
+            service?.touchActivity("${desc.displayName} · ctx ${desc.nCtx}")
             val chats = withContext(Dispatchers.IO) { ChatRepository.listChats(context) }
             _uiState.update {
                 it.copy(
@@ -242,31 +300,32 @@ class ChatViewModel : ViewModel() {
                     activeModel = desc,
                     messages = savedMsgs,
                     savedChats = chats,
-                    engineState = svc.engine.getState(),
-                    statusBanner = "$fmtTag · $modeTag · ${desc.tensorCount} tensores · ctx ${desc.nCtx}",
+                    engineState = eng.getState(),
+                    statusBanner = "$fmtTag · KV q4_0 · ${desc.tensorCount} tensores · ctx ${desc.nCtx}",
                 )
             }
+            refreshSystemStatus()
         }.onFailure { err ->
             _uiState.update {
                 it.copy(
                     isLoadingModel = false,
                     loadProgress = 0f,
                     loadStage = "",
-                    engineState = svc.engine.getState(),
-                    statusBanner = "Error al cargar: ${err.message}",
+                    engineState = eng.getState(),
+                    statusBanner = "Error al montar: ${err.message}",
                 )
             }
         }
     }
 
     fun cancelLoadOrGeneration() {
-        service?.engine?.cancel()
+        engineOrNull()?.cancel()
         stopGeneration()
     }
 
     fun sendPrompt(prompt: String) {
         val clean = prompt.trim()
-        val svc = service ?: return
+        val eng = engineOrNull() ?: return
         if (clean.isEmpty() || _uiState.value.isGenerating || _uiState.value.isLoadingModel) return
 
         val userMsg = ChatMessage(id = nextId++, isUser = true, content = clean)
@@ -280,9 +339,9 @@ class ChatViewModel : ViewModel() {
                 engineState = EngineState.GENERATING,
             )
         }
-        svc.touchActivity("Generando...")
+        service?.acquireWakeLock()
+        service?.touchActivity("Generando...")
 
-        // Tecnica de motor de videojuegos: frame-pacing 30 Hz (33ms) para evitar recomposiciones por token
         val thinkBuf = StringBuilder()
         val contentBuf = StringBuilder()
         val bufLock = Any()
@@ -320,7 +379,7 @@ class ChatViewModel : ViewModel() {
         generationJob?.cancel()
         generationJob = viewModelScope.launch {
             try {
-                svc.engine.generateStream(clean).collect { ev ->
+                eng.generateStream(clean).collect { ev ->
                     when (ev) {
                         is StreamEvent.Thinking -> synchronized(bufLock) {
                             thinkBuf.append(ev.delta)
@@ -346,20 +405,23 @@ class ChatViewModel : ViewModel() {
                                 )
                             }
                             updateMessage(asstId) { m -> m.copy(stats = st, isStreaming = false) }
-                            svc.touchActivity("Activo · ${_uiState.value.activeModel?.displayName ?: "-"}")
+                            service?.releaseWakeLock()
+                            service?.touchActivity("Activo · ${_uiState.value.activeModel?.displayName ?: "-"}")
                             _uiState.update {
-                                it.copy(isGenerating = false, engineState = svc.engine.getState())
+                                it.copy(isGenerating = false, engineState = eng.getState())
                             }
                             persistCurrentChat()
+                            refreshSystemStatus()
                         }
                         is StreamEvent.Error -> {
                             flushBuffers()
                             uiFlushJob?.cancel()
+                            service?.releaseWakeLock()
                             updateMessage(asstId) { m ->
                                 m.copy(content = "Error: ${ev.message}", isStreaming = false)
                             }
                             _uiState.update {
-                                it.copy(isGenerating = false, engineState = svc.engine.getState())
+                                it.copy(isGenerating = false, engineState = eng.getState())
                             }
                         }
                     }
@@ -367,6 +429,7 @@ class ChatViewModel : ViewModel() {
             } finally {
                 uiFlushJob?.cancel()
                 flushBuffers()
+                service?.releaseWakeLock()
             }
         }
     }
@@ -376,7 +439,7 @@ class ChatViewModel : ViewModel() {
         val modelName = _uiState.value.activeModel?.displayName
         val ctx = appContext
         viewModelScope.launch(Dispatchers.IO) {
-            service?.engine?.clearHistory()
+            engineOrNull()?.clearHistory()
             if (ctx != null && modelName != null) {
                 ChatRepository.deleteChat(ctx, modelName)
                 val chats = ChatRepository.listChats(ctx)
@@ -387,13 +450,14 @@ class ChatViewModel : ViewModel() {
     }
 
     fun stopGeneration() {
-        service?.engine?.cancel()
+        engineOrNull()?.cancel()
         generationJob?.cancel()
         uiFlushJob?.cancel()
+        service?.releaseWakeLock()
         _uiState.update { st ->
             st.copy(
                 isGenerating = false,
-                engineState = service?.engine?.getState() ?: EngineState.COLD_UNLOADED,
+                engineState = engineOrNull()?.getState() ?: EngineState.COLD_UNLOADED,
                 messages = st.messages.map { m ->
                     if (m.isStreaming) m.copy(isStreaming = false, stats = m.stats.ifEmpty { "Detenido" }) else m
                 }
@@ -405,14 +469,15 @@ class ChatViewModel : ViewModel() {
     fun idleSleep() {
         stopGeneration()
         viewModelScope.launch(Dispatchers.IO) {
-            service?.engine?.sleepIdle()
+            engineOrNull()?.sleepIdle()
             service?.updateNotification("Reposo corto · Nivel 1")
             _uiState.update {
                 it.copy(
                     engineState = EngineState.IDLE_SLEEPING,
-                    statusBanner = "Nivel 1 (KV liberado, mmap listo)"
+                    statusBanner = "Nivel 1 (KV liberado, mmap Asset listo)"
                 )
             }
+            refreshSystemStatus()
         }
     }
 
@@ -420,7 +485,7 @@ class ChatViewModel : ViewModel() {
         persistCurrentChat()
         stopGeneration()
         viewModelScope.launch(Dispatchers.IO) {
-            service?.engine?.unloadCold()
+            engineOrNull()?.unloadCold()
             service?.updateNotification("Descargado en frío · Nivel 2")
             _uiState.update {
                 it.copy(
@@ -429,6 +494,7 @@ class ChatViewModel : ViewModel() {
                     statusBanner = "Modelo descargado (Nivel 2 · Frío)"
                 )
             }
+            refreshSystemStatus()
         }
     }
 
@@ -449,5 +515,14 @@ class ChatViewModel : ViewModel() {
         }
     }
 
-    private data class Quintuple<A, B, C, D, E>(val a: A, val b: B, val c: C, val d: D, val e: E)
+    private data class InitData(
+        val topology: String,
+        val state: EngineState,
+        val ramSummary: String,
+        val batteryUnrestricted: Boolean,
+        val packs: List<LocalAssetPack>,
+        val dirPath: String,
+        val chats: List<SavedChatSummary>,
+        val autoPreset: PerfPreset,
+    )
 }

@@ -38,9 +38,9 @@ struct EngineConfig {
     float repeat_penalty = 1.10f;
     float temperature = 0.25f;
     bool flash_attn = true;
-    bool repack_weights = true;   // Tecnica tipo texture-tiling: repack L1/L2 NEON (+1.5-2.5x velocidad)
+    bool repack_weights = false;  // SIEMPRE false en modo Asset zero-copy (--no-repack: evita copiar 2.5GB a RssAnon/Swap)
     bool enable_thinking = true;  // Permite razonamiento <think> o lo suprime (/no_think)
-    std::string kv_type = "q4_0"; // q4_0, q8_0, f16
+    std::string kv_type = "q4_0"; // Fijo en q4_0 para minima RAM (identico a Termux CLI)
     std::string system_prompt = "Eres MatrixSinergy, un asistente claro, preciso y conciso en espanol.";
 };
 

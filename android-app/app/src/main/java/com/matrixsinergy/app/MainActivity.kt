@@ -1,6 +1,7 @@
 package com.matrixsinergy.app
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -11,6 +12,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.provider.OpenableColumns
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -31,7 +33,7 @@ class MainActivity : ComponentActivity() {
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             val binder = service as? ModelOrchestratorService.LocalBinder ?: return
-            vm.attachService(applicationContext, binder.getService())
+            vm.attachService(binder.getService())
             bound = true
         }
 
@@ -63,7 +65,7 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) {
-            vm.packGgufToAssetPack(this, uri, queryDisplayName(uri))
+            vm.packAndMountGguf(this, uri, queryDisplayName(uri))
         }
     }
 
@@ -74,6 +76,9 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(0xFF090D0B.toInt())
         )
 
+        // Inicializa EngineHolder inmediatamente sin esperar al ForegroundService
+        vm.initialize(applicationContext)
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED
@@ -82,9 +87,12 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        val svcIntent = Intent(this, ModelOrchestratorService::class.java)
-        ContextCompat.startForegroundService(this, svcIntent)
-        bindService(svcIntent, connection, Context.BIND_AUTO_CREATE)
+        try {
+            val svcIntent = Intent(this, ModelOrchestratorService::class.java)
+            ContextCompat.startForegroundService(this, svcIntent)
+            bindService(svcIntent, connection, Context.BIND_AUTO_CREATE)
+        } catch (_: Exception) {
+        }
 
         setContent {
             MatrixTheme {
@@ -92,9 +100,15 @@ class MainActivity : ComponentActivity() {
                     vm = vm,
                     onPickModel = { pickModelLauncher.launch(arrayOf("*/*")) },
                     onPickGgufToPack = { pickGgufToPackLauncher.launch(arrayOf("*/*")) },
+                    onRequestBatteryUnrestricted = { openBatteryOptimizationPrompt() },
                 )
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        vm.refreshSystemStatus()
     }
 
     override fun onDestroy() {
@@ -103,6 +117,21 @@ class MainActivity : ComponentActivity() {
             bound = false
         }
         super.onDestroy()
+    }
+
+    @SuppressLint("BatteryLife")
+    private fun openBatteryOptimizationPrompt() {
+        try {
+            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
+            try {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private fun queryDisplayName(uri: Uri): String {
