@@ -1,0 +1,27 @@
+# Modelos y Asset Packs
+*.pak
+*.gguf
+*.bin
+*.safetensors
+
+# Binarios compilados y caches
+*.so
+*.o
+__pycache__/
+*.py[cod]
+
+# Estado en ejecucion (sockets, pids, logs, KV cache)
+*.sock
+*.pid
+*.log
+*.log.*
+*.meta.json
+kv_cache/
+.matrix/
+
+# Backups y secretos
+*.bak*
+*.env
+*_key
+.ia_key
+.or_key

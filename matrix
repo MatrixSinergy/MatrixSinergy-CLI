@@ -1,0 +1,4 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# MatrixSinergy CLI - modelos locales llama.cpp + API + tools
+export PATH=$PREFIX/bin:$PATH
+exec python3 "$HOME/matrix.py" "$@"
