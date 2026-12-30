@@ -624,7 +624,7 @@ private fun AppNavigationDrawer(
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            text = "${chat.messageCount} mensajes · ${chat.lastPreview}",
+                            text = "${chat.messageCount} mensajes guardados",
                             color = pal.muted,
                             fontSize = 11.sp,
                             maxLines = 1,
