@@ -15,19 +15,36 @@ matrix::MatrixEngine& engine() {
 
 extern "C" {
 
+JNIEXPORT void JNICALL
+Java_com_matrixsinergy_app_engine_NativeEngine_nativeInit(
+        JNIEnv* env, jobject, jstring jBackendDir) {
+    const char* raw = jBackendDir ? env->GetStringUTFChars(jBackendDir, nullptr) : nullptr;
+    std::string dir = raw ? raw : "";
+    if (raw) env->ReleaseStringUTFChars(jBackendDir, raw);
+    engine().initBackends(dir);
+}
+
 JNIEXPORT jstring JNICALL
 Java_com_matrixsinergy_app_engine_NativeEngine_nativeGetTopology(JNIEnv* env, jobject) {
-    return env->NewStringUTF(engine().topology().summary.c_str());
+    return env->NewStringUTF(engine().acceleratorsSummary().c_str());
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_matrixsinergy_app_engine_NativeEngine_nativeHasGpu(JNIEnv*, jobject) {
+    return engine().hasGpuBackend() ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jstring JNICALL
 Java_com_matrixsinergy_app_engine_NativeEngine_nativeLoadFromFd(
-        JNIEnv* env, jobject, jint fd, jint nCtx, jint nBatch, jint nUbatch, jboolean useVulkan) {
+        JNIEnv* env, jobject, jint fd, jint nCtx, jint nBatch, jint nUbatch,
+        jboolean useVulkan, jint gpuLayers, jfloat temperature) {
     matrix::EngineConfig cfg;
     cfg.n_ctx = nCtx;
     cfg.n_batch = nBatch;
     cfg.n_ubatch = nUbatch;
     cfg.use_vulkan = (useVulkan == JNI_TRUE);
+    cfg.gpu_layers = gpuLayers;
+    cfg.temperature = temperature;
 
     std::string err;
     if (!engine().loadFromFd(static_cast<int>(fd), true, cfg, &err)) {
@@ -35,7 +52,8 @@ Java_com_matrixsinergy_app_engine_NativeEngine_nativeLoadFromFd(
     }
     const auto& p = engine().modelInfo();
     std::string ok = "OK:" + p.entry_name + "|" + std::to_string(p.data_size) +
-                     "|" + std::to_string(p.tensor_count);
+                     "|" + std::to_string(p.tensor_count) +
+                     "|" + (engine().isUsingGpu() ? "1" : "0");
     return env->NewStringUTF(ok.c_str());
 }
 
@@ -49,7 +67,7 @@ Java_com_matrixsinergy_app_engine_NativeEngine_nativeGenerate(
     jclass cls = env->GetObjectClass(callback);
     jmethodID mThink = env->GetMethodID(cls, "onThinkingBytes", "([B)V");
     jmethodID mContent = env->GetMethodID(cls, "onContentBytes", "([B)V");
-    jmethodID mDone = env->GetMethodID(cls, "onComplete", "(DDIIZ)V");
+    jmethodID mDone = env->GetMethodID(cls, "onComplete", "(DDIIIDZZ)V");
     jmethodID mErr = env->GetMethodID(cls, "onError", "(Ljava/lang/String;)V");
 
     auto sendBytes = [&](jmethodID mid, const std::string& s) {
@@ -68,7 +86,10 @@ Java_com_matrixsinergy_app_engine_NativeEngine_nativeGenerate(
     cb.on_complete = [&](const matrix::GenerationMetrics& m) {
         env->CallVoidMethod(callback, mDone,
                             m.ttft_ms, m.total_ms, m.prompt_tokens,
-                            m.generated_tokens, m.cancelled ? JNI_TRUE : JNI_FALSE);
+                            m.cached_tokens, m.generated_tokens,
+                            m.tokens_per_sec,
+                            m.cancelled ? JNI_TRUE : JNI_FALSE,
+                            m.used_gpu ? JNI_TRUE : JNI_FALSE);
     };
     cb.on_error = [&](const std::string& e) {
         jstring s = env->NewStringUTF(e.c_str());
@@ -77,6 +98,11 @@ Java_com_matrixsinergy_app_engine_NativeEngine_nativeGenerate(
     };
 
     engine().generateStream(prompt, cb);
+}
+
+JNIEXPORT void JNICALL
+Java_com_matrixsinergy_app_engine_NativeEngine_nativeClearHistory(JNIEnv*, jobject) {
+    engine().clearHistory();
 }
 
 JNIEXPORT void JNICALL

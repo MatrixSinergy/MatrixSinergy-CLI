@@ -6,14 +6,17 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.matrixsinergy.app.engine.EngineState
 import com.matrixsinergy.app.engine.ModelDescriptor
+import com.matrixsinergy.app.engine.PerfPreset
 import com.matrixsinergy.app.engine.StreamEvent
 import com.matrixsinergy.app.service.ModelOrchestratorService
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class ChatMessage(
     val id: Long,
@@ -25,12 +28,16 @@ data class ChatMessage(
 )
 
 data class ChatUiState(
-    val topology: String = "Detectando CPU...",
+    val topology: String = "Inicializando aceleradores (GPU/CPU)...",
+    val hasGpu: Boolean = false,
+    val preset: PerfPreset = PerfPreset.BALANCED,
+    val temperature: Float = 0.2f,
     val activeModel: ModelDescriptor? = null,
     val engineState: EngineState = EngineState.COLD_UNLOADED,
     val messages: List<ChatMessage> = emptyList(),
+    val isLoadingModel: Boolean = false,
     val isGenerating: Boolean = false,
-    val statusBanner: String = "Selecciona cualquier modelo .gguf o .pak",
+    val statusBanner: String = "Sin modelo montado",
 )
 
 class ChatViewModel : ViewModel() {
@@ -44,31 +51,65 @@ class ChatViewModel : ViewModel() {
 
     fun attachService(svc: ModelOrchestratorService) {
         service = svc
-        _uiState.update {
-            it.copy(
-                topology = svc.engine.getTopologySummary(),
-                engineState = svc.engine.getState()
-            )
+        viewModelScope.launch {
+            val (topo, gpu, st) = withContext(Dispatchers.IO) {
+                Triple(svc.engine.getTopologySummary(), svc.engine.hasGpu(), svc.engine.getState())
+            }
+            _uiState.update {
+                it.copy(
+                    topology = topo,
+                    hasGpu = gpu,
+                    engineState = st,
+                )
+            }
         }
     }
 
-    fun loadModel(context: Context, uri: Uri, displayName: String, nCtx: Int = 8192) {
+    fun selectPreset(preset: PerfPreset) {
+        _uiState.update { it.copy(preset = preset) }
+    }
+
+    fun setTemperature(temp: Float) {
+        _uiState.update { it.copy(temperature = temp.coerceIn(0.0f, 1.2f)) }
+    }
+
+    fun loadModel(context: Context, uri: Uri, displayName: String) {
         val svc = service ?: return
-        _uiState.update { it.copy(statusBanner = "Montando zero-copy: $displayName...") }
+        val cur = _uiState.value
+        val p = cur.preset
+        _uiState.update {
+            it.copy(
+                isLoadingModel = true,
+                statusBanner = "Montando zero-copy: $displayName (${p.title})..."
+            )
+        }
         viewModelScope.launch {
-            val res = svc.engine.loadModelFromUri(context, uri, displayName, nCtx = nCtx)
+            val res = svc.engine.loadModelFromUri(
+                context = context,
+                uri = uri,
+                displayName = displayName,
+                nCtx = p.nCtx,
+                nBatch = p.nBatch,
+                nUbatch = p.nUbatch,
+                useVulkan = p.useVulkan,
+                gpuLayers = p.gpuLayers,
+                temperature = cur.temperature,
+            )
             res.onSuccess { desc ->
-                svc.touchActivity("Activo: ${desc.displayName} (ctx ${desc.nCtx})")
+                val accel = if (desc.usedGpu) "Vulkan GPU" else "CPU NEON"
+                svc.touchActivity("${desc.displayName} · $accel · ctx ${desc.nCtx}")
                 _uiState.update {
                     it.copy(
+                        isLoadingModel = false,
                         activeModel = desc,
                         engineState = svc.engine.getState(),
-                        statusBanner = "Montado zero-copy: ${desc.displayName} (${desc.tensorCount} tensores)"
+                        statusBanner = "$accel · ${desc.tensorCount} tensores · ctx ${desc.nCtx}"
                     )
                 }
             }.onFailure { err ->
                 _uiState.update {
                     it.copy(
+                        isLoadingModel = false,
                         engineState = svc.engine.getState(),
                         statusBanner = "Error al montar: ${err.message}"
                     )
@@ -80,7 +121,7 @@ class ChatViewModel : ViewModel() {
     fun sendPrompt(prompt: String) {
         val clean = prompt.trim()
         val svc = service ?: return
-        if (clean.isEmpty() || _uiState.value.isGenerating) return
+        if (clean.isEmpty() || _uiState.value.isGenerating || _uiState.value.isLoadingModel) return
 
         val userMsg = ChatMessage(id = nextId++, isUser = true, content = clean)
         val asstId = nextId++
@@ -106,17 +147,21 @@ class ChatViewModel : ViewModel() {
                         m.copy(content = m.content + ev.delta)
                     }
                     is StreamEvent.Complete -> {
-                        val tokS = if (ev.totalMs > 1.0) ev.generatedTokens * 1000.0 / ev.totalMs else 0.0
+                        val hw = if (ev.usedGpu) "GPU" else "CPU"
+                        val cacheInfo = if (ev.cachedTokens > 0) " (${ev.cachedTokens} KV)" else ""
                         val st = if (ev.cancelled) {
-                            "Detenido · %.1fs".format(ev.totalMs / 1000.0)
+                            "Detenido · %.1fs · %d tok".format(ev.totalMs / 1000.0, ev.generatedTokens)
                         } else {
-                            "%.1fs (ttft %.0fms) · %d in / %d out · %.1f tok/s".format(
-                                ev.totalMs / 1000.0, ev.ttftMs,
-                                ev.promptTokens, ev.generatedTokens, tokS
+                            "$hw · %.1fs · ttft %.1fs · %d in$cacheInfo / %d out · %.1f tok/s".format(
+                                ev.totalMs / 1000.0,
+                                ev.ttftMs / 1000.0,
+                                ev.promptTokens,
+                                ev.generatedTokens,
+                                ev.tokensPerSec
                             )
                         }
                         updateMessage(asstId) { m -> m.copy(stats = st, isStreaming = false) }
-                        svc.touchActivity("Activo: ${_uiState.value.activeModel?.displayName ?: "-"}")
+                        svc.touchActivity("Activo · ${_uiState.value.activeModel?.displayName ?: "-"}")
                         _uiState.update {
                             it.copy(isGenerating = false, engineState = svc.engine.getState())
                         }
@@ -134,26 +179,54 @@ class ChatViewModel : ViewModel() {
         }
     }
 
+    fun newChat() {
+        stopGeneration()
+        viewModelScope.launch(Dispatchers.IO) {
+            service?.engine?.clearHistory()
+        }
+        _uiState.update { it.copy(messages = emptyList()) }
+    }
+
     fun stopGeneration() {
         service?.engine?.cancel()
         generationJob?.cancel()
-        _uiState.update {
-            it.copy(
+        _uiState.update { st ->
+            st.copy(
                 isGenerating = false,
-                engineState = service?.engine?.getState() ?: EngineState.COLD_UNLOADED
+                engineState = service?.engine?.getState() ?: EngineState.COLD_UNLOADED,
+                messages = st.messages.map { m ->
+                    if (m.isStreaming) m.copy(isStreaming = false, stats = m.stats.ifEmpty { "Detenido" }) else m
+                }
             )
         }
     }
 
+    fun idleSleep() {
+        stopGeneration()
+        viewModelScope.launch(Dispatchers.IO) {
+            service?.engine?.sleepIdle()
+            service?.updateNotification("Reposo corto · Nivel 1")
+            _uiState.update {
+                it.copy(
+                    engineState = EngineState.IDLE_SLEEPING,
+                    statusBanner = "Nivel 1 (KV liberado, mmap listo)"
+                )
+            }
+        }
+    }
+
     fun coldSleep() {
-        service?.engine?.unloadCold()
-        service?.updateNotification("Descargado en frío (Nivel 2)")
-        _uiState.update {
-            it.copy(
-                activeModel = null,
-                engineState = EngineState.COLD_UNLOADED,
-                statusBanner = "Modelo descargado (Nivel 2 · Frío)"
-            )
+        stopGeneration()
+        viewModelScope.launch(Dispatchers.IO) {
+            service?.engine?.unloadCold()
+            service?.updateNotification("Descargado en frío · Nivel 2")
+            _uiState.update {
+                it.copy(
+                    activeModel = null,
+                    engineState = EngineState.COLD_UNLOADED,
+                    statusBanner = "Modelo descargado (Nivel 2 · Frío)"
+                )
+            }
         }
     }
 

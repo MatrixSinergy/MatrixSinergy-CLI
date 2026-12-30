@@ -9,6 +9,8 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <utility>
+#include <vector>
 
 #ifdef MATRIX_WITH_LLAMA
 struct llama_model;
@@ -26,10 +28,11 @@ enum class EngineState {
 };
 
 struct EngineConfig {
-    int32_t n_ctx = 8192;
+    int32_t n_ctx = 4096;
     int32_t n_batch = 512;
     int32_t n_ubatch = 128;
     int32_t max_tokens = 1024;
+    int32_t gpu_layers = 99; // 0 = solo CPU, >0 = offload Vulkan GPU si disponible
     float temperature = 0.2f;
     bool flash_attn = true;
     bool use_vulkan = true;
@@ -40,9 +43,11 @@ struct GenerationMetrics {
     double ttft_ms = 0.0;
     double total_ms = 0.0;
     int32_t prompt_tokens = 0;
+    int32_t cached_tokens = 0;
     int32_t generated_tokens = 0;
     double tokens_per_sec = 0.0;
     bool cancelled = false;
+    bool used_gpu = false;
 };
 
 struct StreamCallbacks {
@@ -57,8 +62,12 @@ public:
     MatrixEngine();
     ~MatrixEngine();
 
+    // Inicializa backends dinamicos (libggml-vulkan.so + variante CPU optima) desde nativeLibraryDir
+    void initBackends(const std::string& backend_dir);
+
     bool loadFromFd(int fd, bool take_ownership, const EngineConfig& cfg, std::string* out_err = nullptr);
     bool generateStream(const std::string& prompt, const StreamCallbacks& cb);
+    void clearHistory();
     void cancelGeneration();
     void sleepIdle();   // Nivel 1: libera llama_context (KV/buffers), mantiene mmap del modelo
     void unloadCold();  // Nivel 2: libera llama_model y cierra fd (~20 MB totales)
@@ -67,24 +76,34 @@ public:
     const CpuTopologyInfo& topology() const { return topology_; }
     const ModelProbeResult& modelInfo() const { return probe_; }
     const EngineConfig& config() const { return config_; }
+    bool hasGpuBackend() const { return has_gpu_backend_; }
+    bool isUsingGpu() const { return active_gpu_layers_ > 0; }
+    std::string acceleratorsSummary() const { return accelerators_summary_; }
 
 private:
 #ifdef MATRIX_WITH_LLAMA
     bool ensureContextLocked(std::string* out_err);
     void freeContextLocked();
     void freeModelLocked();
+    void refreshAcceleratorsLocked();
 
     FILE* model_fp_ = nullptr;
     llama_model* model_ = nullptr;
     llama_context* ctx_ = nullptr;
     ggml_threadpool* threadpool_gen_ = nullptr;
     ggml_threadpool* threadpool_batch_ = nullptr;
+    std::vector<int32_t> kv_tokens_; // tokens ya evaluados en el KV-cache para reuso multi-turno
 #else
     MappedModel mapped_;
 #endif
     CpuTopologyInfo topology_;
     EngineConfig config_;
     ModelProbeResult probe_{};
+    std::vector<std::pair<std::string, std::string>> history_;
+    bool backends_loaded_ = false;
+    bool has_gpu_backend_ = false;
+    int32_t active_gpu_layers_ = 0;
+    std::string accelerators_summary_;
     std::atomic<EngineState> state_{EngineState::ColdUnloaded};
     std::atomic<bool> cancel_flag_{false};
     std::mutex mutex_;

@@ -11,10 +11,10 @@ android {
 
     defaultConfig {
         applicationId = "com.matrixsinergy.app"
-        minSdk = 29
+        minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0-alpha"
+        versionCode = 2
+        versionName = "0.2.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -26,22 +26,31 @@ android {
                 arguments += listOf(
                     "-DCMAKE_BUILD_TYPE=Release",
                     "-DANDROID_STL=c++_shared",
-                    "-DMATRIX_ENABLE_VULKAN=OFF",
-                    "-DGGML_NATIVE=OFF",
-                    "-DCMAKE_C_FLAGS_RELEASE=-O3 -march=armv8.2-a+dotprod+fp16",
-                    "-DCMAKE_CXX_FLAGS_RELEASE=-O3 -march=armv8.2-a+dotprod+fp16"
+                    "-DMATRIX_ENABLE_VULKAN=ON",
+                    "-DMATRIX_UNIVERSAL_CPU=ON"
                 )
             }
         }
     }
 
     buildTypes {
+        debug {
+            isDebuggable = true
+        }
         release {
             isMinifyEnabled = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+        }
+    }
+
+    packaging {
+        jniLibs {
+            // Requerido para que ggml_backend_load_all_from_path() cargue dinamicamente
+            // libggml-vulkan.so y la variante CPU optima (armv8.0 / 8.2 / 8.6)
+            useLegacyPackaging = true
         }
     }
 
@@ -77,5 +86,6 @@ dependencies {
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-extended")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 }
