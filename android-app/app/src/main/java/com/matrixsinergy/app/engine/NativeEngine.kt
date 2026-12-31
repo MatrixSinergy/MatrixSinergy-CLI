@@ -81,6 +81,7 @@ class NativeEngine {
     private external fun nativeInit(backendDir: String, allowGpu: Boolean)
     private external fun nativeHasGpu(): Boolean
     private external fun nativeGetTopology(): String
+    private external fun nativeGetGpuProbeStatus(): String
     private external fun nativeLoadFromFd(
         fd: Int,
         nCtx: Int,
@@ -136,6 +137,7 @@ class NativeEngine {
 
     fun hasGpuBackend(): Boolean = nativeHasGpu()
     fun getTopologySummary(): String = nativeGetTopology()
+    fun getGpuProbeStatus(): String = nativeGetGpuProbeStatus()
     fun getState(): EngineState = EngineState.fromCode(nativeGetState())
 
     fun updateRuntimeConfig(s: EngineSettings, systemPromptOverride: String? = null) {

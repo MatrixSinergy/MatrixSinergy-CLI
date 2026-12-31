@@ -42,6 +42,11 @@ Java_com_matrixsinergy_app_engine_NativeEngine_nativeGetTopology(JNIEnv* env, jo
 }
 
 JNIEXPORT jstring JNICALL
+Java_com_matrixsinergy_app_engine_NativeEngine_nativeGetGpuProbeStatus(JNIEnv* env, jobject) {
+    return env->NewStringUTF(engine().gpuProbeStatus().c_str());
+}
+
+JNIEXPORT jstring JNICALL
 Java_com_matrixsinergy_app_engine_NativeEngine_nativeLoadFromFd(
         JNIEnv* env, jobject,
         jint fd, jint nCtx, jint nBatch, jint nUbatch,

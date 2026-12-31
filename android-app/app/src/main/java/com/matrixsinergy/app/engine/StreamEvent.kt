@@ -66,14 +66,68 @@ enum class GpuProfile(val layers: Int, val title: String, val subtitle: String) 
 }
 
 enum class AgentMode(val key: String, val title: String, val subtitle: String) {
-    SINGLE("single", "Normal", "1 agente directo"),
-    MULTI_AGENT("multi", "Multi-Agente", "Planificador → Ejecutor → Revisor (misma RAM)");
+    SINGLE("single", "Chat Individual", "1 modelo con configuración general"),
+    MULTI_AGENT("multi", "Multi-Agente", "Cadena de roles configurables (misma RAM)");
 
     companion object {
         fun fromKey(k: String?): AgentMode =
             entries.firstOrNull { it.key == k } ?: SINGLE
     }
 }
+
+enum class ToolApprovalPolicy(val key: String, val label: String) {
+    ASK_EVERY_TIME("ask", "Pedir permiso en cada consulta"),
+    AUTO_ALL("auto", "Automático (continuar sin preguntar)");
+
+    companion object {
+        fun fromKey(k: String?): ToolApprovalPolicy =
+            entries.firstOrNull { it.key == k } ?: ASK_EVERY_TIME
+    }
+}
+
+data class AgentRoleConfig(
+    val id: Int,
+    val enabled: Boolean = true,
+    val name: String,
+    val instructions: String,
+    val temperature: Float = 0.25f,
+    val maxTokens: Int = 768,
+    val allowShell: Boolean = false,
+    val allowWeb: Boolean = false,
+)
+
+fun defaultMultiAgentRoles(): List<AgentRoleConfig> = listOf(
+    AgentRoleConfig(
+        id = 1,
+        enabled = true,
+        name = "Planificador",
+        instructions = "Eres el Agente Planificador. Analiza el pedido del usuario y escribe un plan claro en 3 a 5 pasos concretos para que el siguiente agente lo ejecute.",
+        temperature = 0.20f,
+        maxTokens = 448,
+        allowShell = false,
+        allowWeb = true,
+    ),
+    AgentRoleConfig(
+        id = 2,
+        enabled = true,
+        name = "Ejecutor",
+        instructions = "Eres el Agente Ejecutor. Recibes el plan del Agente 1 y desarrollas la solución completa, código o comandos necesarios.",
+        temperature = 0.25f,
+        maxTokens = 1024,
+        allowShell = true,
+        allowWeb = true,
+    ),
+    AgentRoleConfig(
+        id = 3,
+        enabled = true,
+        name = "Revisor Final",
+        instructions = "Eres el Agente Revisor. Verificas la solución del Agente 2, corriges cualquier error y entregas la respuesta final clara y directa al usuario.",
+        temperature = 0.15f,
+        maxTokens = 768,
+        allowShell = false,
+        allowWeb = false,
+    ),
+)
 
 data class AttachmentItem(
     val id: String,

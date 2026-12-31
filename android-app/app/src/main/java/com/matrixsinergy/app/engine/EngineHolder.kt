@@ -4,9 +4,12 @@ import android.content.Context
 import com.matrixsinergy.app.service.ModelOrchestratorService
 import com.matrixsinergy.app.storage.AppPrefs
 import com.matrixsinergy.app.storage.ChatRepository
+import com.matrixsinergy.app.tools.ShellOutputLine
+import com.matrixsinergy.app.tools.ShellRunState
 import com.matrixsinergy.app.tools.ShellTool
 import com.matrixsinergy.app.tools.WebTool
 import com.matrixsinergy.app.ui.ChatMessage
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -16,15 +19,15 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Orquestador y estado a nivel de proceso.
- *
- * Clave de persistencia:
- * - Todas las generaciones (Normal, Agente con Shell/Web, Multi-Agente) corren en [engineScope]
- *   (a nivel de proceso) respaldadas por ModelOrchestratorService (ForegroundService + WakeLock).
- * - Salir de la app o cambiar a otras apps NO corta la generacion ni pierde el chat.
+ * Orquestador y estado a nivel de proceso:
+ *  - Generación persistente en segundo plano sin congelar UI al volver (flush 80ms + mutex no bloqueante)
+ *  - Confirmación interactiva o automática para Shell y Web
+ *  - Shell en vivo con stdout/stderr coloreado, botón Detener, Re-ejecutar y entrada stdin
+ *  - Cadena Multi-Agente con roles, prompts, temperatura y permisos independientes
  */
 object EngineHolder {
     @Volatile
@@ -38,14 +41,18 @@ object EngineHolder {
     val activeModelFlow = MutableStateFlow<ModelDescriptor?>(null)
     val messagesFlow = MutableStateFlow<List<ChatMessage>>(emptyList())
     val settingsFlow = MutableStateFlow(EngineSettings())
+    val multiAgentRolesFlow = MutableStateFlow(defaultMultiAgentRoles())
     val engineStateFlow = MutableStateFlow(EngineState.COLD_UNLOADED)
     val isGeneratingFlow = MutableStateFlow(false)
     val statusBannerFlow = MutableStateFlow("Sin modelo montado")
     val gpuCrashRevertedFlow = MutableStateFlow(false)
+    val gpuProbeStatusFlow = MutableStateFlow("No probado")
 
     private val idCounter = AtomicLong(1L)
     private var generationJob: Job? = null
     private var uiFlushJob: Job? = null
+
+    private val pendingApprovals = ConcurrentHashMap<Long, CompletableDeferred<Boolean>>()
 
     private val shellTagRegex = Regex("(?is)\\[SHELL\\](.*?)\\[/SHELL\\]")
     private val webTagRegex = Regex("(?is)\\[WEB\\](.*?)\\[/WEB\\]")
@@ -76,9 +83,57 @@ object EngineHolder {
                 }
                 val gpuLayers = AppPrefs.getGpuProfile(appCtx).layers
                 eng.init(appCtx, gpuLayers > 0)
+                gpuProbeStatusFlow.value = eng.getGpuProbeStatus()
                 engineStateFlow.value = eng.getState()
                 instance = eng
             }
+        }
+    }
+
+    fun approveTool(msgId: Long, allow: Boolean) {
+        pendingApprovals.remove(msgId)?.complete(allow)
+    }
+
+    fun sendShellInput(msgId: Long, input: String) {
+        ShellTool.sendInput(msgId, input)
+    }
+
+    fun stopShell(msgId: Long) {
+        ShellTool.stopSession(msgId)
+    }
+
+    fun rerunShellCard(context: Context, msgId: Long, command: String, allowWebInShell: Boolean) {
+        val appCtx = context.applicationContext
+        engineScope.launch {
+            updateMsg(msgId) {
+                it.copy(
+                    shellState = ShellRunState.RUNNING,
+                    shellLines = emptyList(),
+                    stats = "Ejecutando...",
+                    isStreaming = true,
+                )
+            }
+            val res = ShellTool.runInteractive(
+                sessionId = msgId,
+                command = command,
+                workingDir = appCtx.filesDir,
+                allowWebInShell = allowWebInShell,
+            ) { line ->
+                updateMsg(msgId) { m -> m.copy(shellLines = m.shellLines + line) }
+            }
+            val finalState = when {
+                res.stoppedByUser -> ShellRunState.STOPPED
+                res.exitCode == 0 -> ShellRunState.COMPLETED
+                else -> ShellRunState.FAILED
+            }
+            updateMsg(msgId) {
+                it.copy(
+                    shellState = finalState,
+                    stats = "Shell · exit ${res.exitCode}",
+                    isStreaming = false,
+                )
+            }
+            persistChat(appCtx)
         }
     }
 
@@ -93,12 +148,15 @@ object EngineHolder {
             sb.append("\n\n").append(roleInstruction)
         }
         if (shellEnabled || webEnabled) {
-            sb.append("\n\nHerramientas autónomas disponibles:")
+            sb.append("\n\nHerramientas disponibles:")
             if (shellEnabled) {
-                sb.append("\n- Para ejecutar un comando en la terminal local Android (igual que Termux), escribe exactamente: [SHELL]comando[/SHELL]. Recibirás la salida real para continuar.")
+                sb.append("\n- Para ejecutar un comando en la terminal local Android, escribe exactamente: [SHELL]comando[/SHELL].")
+                if (webEnabled) {
+                    sb.append(" Dentro del shell también tienes el comando `web \"url o consulta\"` para consultar internet.")
+                }
             }
             if (webEnabled) {
-                sb.append("\n- Para buscar en internet o leer una URL, escribe exactamente: [WEB]consulta o url[/WEB]. Recibirás el contenido web para responder.")
+                sb.append("\n- Para buscar en internet o leer una URL directamente, escribe exactamente: [WEB]consulta o url[/WEB].")
             }
             sb.append("\nUsa herramientas solo cuando necesites datos reales del sistema o de internet.")
         }
@@ -112,6 +170,7 @@ object EngineHolder {
         retryPayload: String,
         shellEnabled: Boolean,
         webEnabled: Boolean,
+        approvalPolicy: ToolApprovalPolicy,
         onFinishedSpeak: ((String) -> Unit)? = null,
     ) {
         val appCtx = context.applicationContext
@@ -138,7 +197,16 @@ object EngineHolder {
         generationJob = engineScope.launch {
             try {
                 val finalAnswer: String = if (isMulti) {
-                    executeMultiAgentPipeline(appCtx, eng, settings, modelPrompt, shellEnabled, webEnabled)
+                    executeMultiAgentPipeline(
+                        appCtx = appCtx,
+                        eng = eng,
+                        baseSettings = settings,
+                        roles = multiAgentRolesFlow.value,
+                        userPrompt = modelPrompt,
+                        globalShellEnabled = shellEnabled,
+                        globalWebEnabled = webEnabled,
+                        approvalPolicy = approvalPolicy,
+                    )
                 } else {
                     executeAgenticSingle(
                         appCtx = appCtx,
@@ -149,6 +217,7 @@ object EngineHolder {
                         roleInstruction = null,
                         shellEnabled = shellEnabled,
                         webEnabled = webEnabled,
+                        approvalPolicy = approvalPolicy,
                     )
                 }
                 if (finalAnswer.isNotBlank() && onFinishedSpeak != null) {
@@ -156,6 +225,8 @@ object EngineHolder {
                 }
             } finally {
                 uiFlushJob?.cancel()
+                pendingApprovals.values.forEach { it.complete(false) }
+                pendingApprovals.clear()
                 isGeneratingFlow.value = false
                 engineStateFlow.value = eng.getState()
                 serviceRef?.releaseWakeLock()
@@ -168,48 +239,43 @@ object EngineHolder {
     private suspend fun executeMultiAgentPipeline(
         appCtx: Context,
         eng: NativeEngine,
-        settings: EngineSettings,
+        baseSettings: EngineSettings,
+        roles: List<AgentRoleConfig>,
         userPrompt: String,
-        shellEnabled: Boolean,
-        webEnabled: Boolean,
+        globalShellEnabled: Boolean,
+        globalWebEnabled: Boolean,
+        approvalPolicy: ToolApprovalPolicy,
     ): String {
-        // 1) Agente Planificador
-        val plan = executeAgenticSingle(
-            appCtx = appCtx,
-            eng = eng,
-            settings = settings.copy(maxTokens = settings.maxTokens.coerceAtMost(512)),
-            initialPrompt = "Tarea del usuario:\n$userPrompt\n\nCrea un plan técnico breve y concreto (3-5 pasos) para resolverla.",
-            roleLabel = "Planificador (1/3)",
-            roleInstruction = "Eres el Agente Planificador. Analiza el objetivo y da pasos claros y breves.",
-            shellEnabled = false,
-            webEnabled = webEnabled,
-        )
-        if (!isGeneratingFlow.value) return plan
+        val activeRoles = roles.filter { it.enabled }.ifEmpty { defaultMultiAgentRoles().take(1) }
+        var previousOutput = ""
+        val total = activeRoles.size
 
-        // 2) Agente Ejecutor (con acceso a Shell y Web)
-        val execution = executeAgenticSingle(
-            appCtx = appCtx,
-            eng = eng,
-            settings = settings,
-            initialPrompt = "Ejecuta el siguiente plan para resolver la solicitud del usuario:\n\n[PLAN]\n$plan\n[/PLAN]\n\n[SOLICITUD]\n$userPrompt",
-            roleLabel = "Ejecutor (2/3)",
-            roleInstruction = "Eres el Agente Ejecutor. Desarrolla la solución completa, código o comandos necesarios.",
-            shellEnabled = shellEnabled,
-            webEnabled = webEnabled,
-        )
-        if (!isGeneratingFlow.value) return execution
-
-        // 3) Agente Revisor / Sintetizador
-        return executeAgenticSingle(
-            appCtx = appCtx,
-            eng = eng,
-            settings = settings.copy(maxTokens = settings.maxTokens.coerceAtMost(768)),
-            initialPrompt = "Revisa la solución del Ejecutor frente a la solicitud original, corrige cualquier fallo y entrega la respuesta final clara y directa.\n\n[SOLICITUD]\n$userPrompt\n\n[SOLUCIÓN]\n$execution",
-            roleLabel = "Revisor Final (3/3)",
-            roleInstruction = "Eres el Agente Revisor. Verifica precisión, corrige errores y presenta la respuesta final limpia.",
-            shellEnabled = false,
-            webEnabled = false,
-        )
+        for ((index, role) in activeRoles.withIndex()) {
+            if (!isGeneratingFlow.value) break
+            val stepNum = index + 1
+            val promptForRole = if (index == 0) {
+                "Solicitud del usuario:\n$userPrompt"
+            } else {
+                val prevName = activeRoles[index - 1].name
+                "Solicitud original del usuario:\n$userPrompt\n\n[APORTE DEL AGENTE ANTERIOR ($prevName)]\n$previousOutput\n[/APORTE]\n\nContinúa con tu rol."
+            }
+            val roleSettings = baseSettings.copy(
+                temperature = role.temperature,
+                maxTokens = role.maxTokens,
+            )
+            previousOutput = executeAgenticSingle(
+                appCtx = appCtx,
+                eng = eng,
+                settings = roleSettings,
+                initialPrompt = promptForRole,
+                roleLabel = "${role.name} ($stepNum/$total)",
+                roleInstruction = role.instructions,
+                shellEnabled = globalShellEnabled && role.allowShell,
+                webEnabled = globalWebEnabled && role.allowWeb,
+                approvalPolicy = approvalPolicy,
+            )
+        }
+        return previousOutput
     }
 
     private suspend fun executeAgenticSingle(
@@ -221,6 +287,7 @@ object EngineHolder {
         roleInstruction: String?,
         shellEnabled: Boolean,
         webEnabled: Boolean,
+        approvalPolicy: ToolApprovalPolicy,
     ): String {
         val sysPrompt = buildToolAugmentedSystemPrompt(
             basePrompt = settings.systemPrompt,
@@ -237,14 +304,15 @@ object EngineHolder {
         for (step in 0 until maxToolSteps) {
             val asstId = nextMsgId()
             val label = if (step == 0) roleLabel else "$roleLabel · paso ${step + 1}"
-            val asstMsg = ChatMessage(
-                id = asstId,
-                isUser = false,
-                agentRole = label,
-                liveProgress = "Iniciando inferencia...",
-                isStreaming = true,
-            )
-            messagesFlow.update { it + asstMsg }
+            messagesFlow.update {
+                it + ChatMessage(
+                    id = asstId,
+                    isUser = false,
+                    agentRole = label,
+                    liveProgress = "Iniciando inferencia...",
+                    isStreaming = true,
+                )
+            }
 
             val turnResult = runSingleModelTurn(eng, asstId, currentPrompt)
             lastContent = turnResult.content
@@ -252,26 +320,61 @@ object EngineHolder {
                 return lastContent
             }
 
-            // Detectar si el modelo solicito ejecutar Shell o Web autonomamente
             val shellMatch = if (shellEnabled) shellTagRegex.find(lastContent) else null
             val webMatch = if (webEnabled && shellMatch == null) webTagRegex.find(lastContent) else null
 
             if (shellMatch != null) {
                 val cmd = shellMatch.groupValues[1].trim()
                 val toolId = nextMsgId()
+                val needAsk = (approvalPolicy == ToolApprovalPolicy.ASK_EVERY_TIME)
                 messagesFlow.update {
                     it + ChatMessage(
                         id = toolId,
                         isUser = false,
-                        agentRole = "Shell Autónomo",
-                        content = "Ejecutando `$cmd`...",
-                        isStreaming = true,
+                        agentRole = "Shell en vivo",
+                        shellCommand = cmd,
+                        shellState = if (needAsk) ShellRunState.PENDING_PERMISSION else ShellRunState.RUNNING,
+                        isStreaming = !needAsk,
                     )
                 }
-                val res = ShellTool.runCommand(cmd, appCtx.filesDir)
+
+                if (needAsk) {
+                    val def = CompletableDeferred<Boolean>()
+                    pendingApprovals[toolId] = def
+                    serviceRef?.touchActivity("Esperando permiso para Shell...")
+                    val approved = def.await()
+                    if (!approved) {
+                        updateMsg(toolId) {
+                            it.copy(
+                                shellState = ShellRunState.STOPPED,
+                                shellLines = listOf(ShellOutputLine("Ejecución rechazada por el usuario.", isError = true)),
+                                stats = "Rechazado",
+                                isStreaming = false,
+                            )
+                        }
+                        currentPrompt = "[SHELL RECHAZADO POR EL USUARIO]\nNo se ejecutó `$cmd`. Responde al usuario sin ejecutar ese comando."
+                        continue
+                    }
+                    updateMsg(toolId) { it.copy(shellState = ShellRunState.RUNNING, isStreaming = true) }
+                }
+
+                serviceRef?.touchActivity("Shell: $cmd")
+                val res = ShellTool.runInteractive(
+                    sessionId = toolId,
+                    command = cmd,
+                    workingDir = appCtx.filesDir,
+                    allowWebInShell = webEnabled,
+                ) { line ->
+                    updateMsg(toolId) { m -> m.copy(shellLines = m.shellLines + line) }
+                }
+                val finalState = when {
+                    res.stoppedByUser -> ShellRunState.STOPPED
+                    res.exitCode == 0 -> ShellRunState.COMPLETED
+                    else -> ShellRunState.FAILED
+                }
                 updateMsg(toolId) {
                     it.copy(
-                        content = "```sh\n$ $cmd\n${res.output}\n```",
+                        shellState = finalState,
                         stats = "Shell · exit ${res.exitCode}",
                         isStreaming = false,
                     )
@@ -283,18 +386,47 @@ object EngineHolder {
             if (webMatch != null) {
                 val query = webMatch.groupValues[1].trim()
                 val toolId = nextMsgId()
+                val needAsk = (approvalPolicy == ToolApprovalPolicy.ASK_EVERY_TIME)
                 messagesFlow.update {
                     it + ChatMessage(
                         id = toolId,
                         isUser = false,
-                        agentRole = "Web Autónoma",
-                        content = "Consultando `$query`...",
-                        isStreaming = true,
+                        agentRole = "Consulta Web",
+                        shellCommand = query,
+                        isWebTool = true,
+                        shellState = if (needAsk) ShellRunState.PENDING_PERMISSION else ShellRunState.RUNNING,
+                        content = if (needAsk) "El modelo solicita consultar: `$query`" else "Consultando `$query`...",
+                        isStreaming = !needAsk,
                     )
                 }
+
+                if (needAsk) {
+                    val def = CompletableDeferred<Boolean>()
+                    pendingApprovals[toolId] = def
+                    serviceRef?.touchActivity("Esperando permiso para Web...")
+                    val approved = def.await()
+                    if (!approved) {
+                        updateMsg(toolId) {
+                            it.copy(
+                                shellState = ShellRunState.STOPPED,
+                                content = "Consulta web rechazada por el usuario.",
+                                stats = "Web · Rechazado",
+                                isStreaming = false,
+                            )
+                        }
+                        currentPrompt = "[WEB RECHAZADA POR EL USUARIO]\nNo se consultó `$query`. Responde usando tu conocimiento local."
+                        continue
+                    }
+                    updateMsg(toolId) {
+                        it.copy(shellState = ShellRunState.RUNNING, content = "Consultando `$query`...", isStreaming = true)
+                    }
+                }
+
+                serviceRef?.touchActivity("Web: $query")
                 val webOut = WebTool.fetchOrSearch(query)
                 updateMsg(toolId) {
                     it.copy(
+                        shellState = ShellRunState.COMPLETED,
                         content = "Consulta web completada (${webOut.length} caracteres).",
                         stats = "Web · $query",
                         isStreaming = false,
@@ -351,10 +483,11 @@ object EngineHolder {
             }
         }
 
+        // Flush a 80ms (~12 Hz) para mantener la UI super fluida al volver de segundo plano
         uiFlushJob?.cancel()
         uiFlushJob = engineScope.launch {
             while (isActive) {
-                delay(40L)
+                delay(80L)
                 flush()
             }
         }
@@ -429,16 +562,20 @@ object EngineHolder {
 
     fun stopGeneration(context: Context? = null) {
         instance?.cancel()
+        pendingApprovals.values.forEach { it.complete(false) }
+        pendingApprovals.clear()
         generationJob?.cancel()
         uiFlushJob?.cancel()
         isGeneratingFlow.value = false
         serviceRef?.releaseWakeLock()
         messagesFlow.update { list ->
             list.map { m ->
-                if (m.isStreaming) {
+                if (m.isStreaming || m.shellState == ShellRunState.PENDING_PERMISSION || m.shellState == ShellRunState.RUNNING) {
+                    if (m.shellCommand != null) ShellTool.stopSession(m.id)
                     m.copy(
                         isStreaming = false,
                         liveProgress = "",
+                        shellState = if (m.shellCommand != null) ShellRunState.STOPPED else m.shellState,
                         failed = true,
                         stats = m.stats.ifEmpty { "Detenido" },
                     )

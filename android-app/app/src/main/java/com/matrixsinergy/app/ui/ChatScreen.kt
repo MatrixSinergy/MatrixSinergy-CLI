@@ -108,6 +108,7 @@ import com.matrixsinergy.app.engine.EngineSettings
 import com.matrixsinergy.app.engine.EngineState
 import com.matrixsinergy.app.engine.GpuProfile
 import com.matrixsinergy.app.engine.PerfPreset
+import com.matrixsinergy.app.engine.ToolApprovalPolicy
 import com.matrixsinergy.app.storage.AppThemeMode
 import com.matrixsinergy.app.storage.LocalAssetPack
 import com.matrixsinergy.app.ui.theme.LocalMatrixPalette
@@ -131,6 +132,7 @@ fun ChatScreen(
 
     var input by remember { mutableStateOf("") }
     var showEngineSettings by remember { mutableStateOf(false) }
+    var showMultiAgentStudio by remember { mutableStateOf(false) }
     var showAppSettings by remember { mutableStateOf(false) }
     var showAssetsSheet by remember { mutableStateOf(false) }
     var monitorExpanded by remember { mutableStateOf(false) }
@@ -185,13 +187,9 @@ fun ChatScreen(
                     scope.launch { drawerState.close() }
                     showAppSettings = true
                 },
-                onToggleAgentMode = {
-                    val next = if (ui.settings.agentMode == AgentMode.SINGLE) {
-                        AgentMode.MULTI_AGENT
-                    } else {
-                        AgentMode.SINGLE
-                    }
-                    vm.setAgentMode(next)
+                onOpenMultiAgentStudio = {
+                    scope.launch { drawerState.close() }
+                    showMultiAgentStudio = true
                 },
                 onIdleSleep = {
                     vm.idleSleep()
@@ -221,14 +219,7 @@ fun ChatScreen(
                         ui = ui,
                         expanded = monitorExpanded,
                         onToggleExpand = { monitorExpanded = !monitorExpanded },
-                        onToggleAgentMode = {
-                            val next = if (ui.settings.agentMode == AgentMode.SINGLE) {
-                                AgentMode.MULTI_AGENT
-                            } else {
-                                AgentMode.SINGLE
-                            }
-                            vm.setAgentMode(next)
-                        },
+                        onOpenMultiAgent = { showMultiAgentStudio = true },
                     )
                 }
             },
@@ -293,12 +284,22 @@ fun ChatScreen(
                             verticalArrangement = Arrangement.spacedBy(18.dp),
                         ) {
                             items(ui.messages, key = { it.id }) { msg ->
-                                EdgeGalleryMessageItem(
-                                    msg = msg,
-                                    canRetry = !ui.isGenerating && !ui.isLoadingModel,
-                                    onSpeak = { vm.speakText(msg.content) },
-                                    onRetry = { prompt -> vm.retryPrompt(prompt) },
-                                )
+                                if (msg.shellCommand != null || msg.shellState != null) {
+                                    LiveToolCard(
+                                        msg = msg,
+                                        onApprove = { allow -> vm.approveTool(msg.id, allow) },
+                                        onStop = { vm.stopShell(msg.id) },
+                                        onRerun = { cmd -> vm.rerunShell(msg.id, cmd) },
+                                        onSendStdin = { txt -> vm.sendShellInput(msg.id, txt) },
+                                    )
+                                } else {
+                                    EdgeGalleryMessageItem(
+                                        msg = msg,
+                                        canRetry = !ui.isGenerating && !ui.isLoadingModel,
+                                        onSpeak = { vm.speakText(msg.content) },
+                                        onRetry = { prompt -> vm.retryPrompt(prompt) },
+                                    )
+                                }
                             }
                         }
                     }
@@ -340,13 +341,29 @@ fun ChatScreen(
                 ui = ui,
                 onSelectPreset = { vm.selectPreset(it) },
                 onSelectGpuProfile = { vm.setGpuProfile(it) },
-                onSelectAgentMode = { vm.setAgentMode(it) },
                 onUpdateSettings = { vm.updateSettings(it) },
                 onReloadModel = {
                     showEngineSettings = false
                     vm.reloadActiveModel()
                 },
                 onClose = { showEngineSettings = false },
+            )
+        }
+    }
+
+    if (showMultiAgentStudio) {
+        ModalBottomSheet(
+            onDismissRequest = { showMultiAgentStudio = false },
+            containerColor = pal.surface,
+        ) {
+            MultiAgentStudioSheet(
+                ui = ui,
+                onToggleMultiAgent = { enabled ->
+                    vm.setAgentMode(if (enabled) AgentMode.MULTI_AGENT else AgentMode.SINGLE)
+                },
+                onUpdateRole = { id, fn -> vm.updateAgentRole(id, fn) },
+                onResetRoles = { vm.resetAgentRoles() },
+                onClose = { showMultiAgentStudio = false },
             )
         }
     }
@@ -361,6 +378,7 @@ fun ChatScreen(
                 onSelectTheme = { vm.setThemeMode(it) },
                 onToggleWeb = { vm.setWebEnabled(it) },
                 onToggleShell = { vm.setShellEnabled(it) },
+                onSelectApprovalPolicy = { vm.setToolApprovalPolicy(it) },
                 onToggleAutoTts = { vm.setAutoTtsEnabled(it) },
                 onRequestBatteryUnrestricted = onRequestBatteryUnrestricted,
                 onClose = { showAppSettings = false },
@@ -399,7 +417,7 @@ private fun TelemetryStrip(
     ui: ChatUiState,
     expanded: Boolean,
     onToggleExpand: () -> Unit,
-    onToggleAgentMode: () -> Unit,
+    onOpenMultiAgent: () -> Unit,
 ) {
     val pal = LocalMatrixPalette.current
     val tel = ui.telemetry
@@ -452,10 +470,11 @@ private fun TelemetryStrip(
                     border = BorderStroke(1.dp, if (isMulti) pal.accent else pal.border),
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
-                        .clickable { onToggleAgentMode() },
+                        .clickable { onOpenMultiAgent() },
                 ) {
+                    val activeCount = ui.multiAgentRoles.count { it.enabled }
                     Text(
-                        text = if (isMulti) "Multi 3x" else "1 Agente",
+                        text = if (isMulti) "Multi ${activeCount}x" else "Individual",
                         color = if (isMulti) pal.accent else pal.muted,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -614,7 +633,7 @@ private fun AppNavigationDrawer(
     onOpenAssets: () -> Unit,
     onOpenEngineSettings: () -> Unit,
     onOpenAppSettings: () -> Unit,
-    onToggleAgentMode: () -> Unit,
+    onOpenMultiAgentStudio: () -> Unit,
     onIdleSleep: () -> Unit,
     onColdSleep: () -> Unit,
 ) {
@@ -647,7 +666,7 @@ private fun AppNavigationDrawer(
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
             )
             Text(
-                text = "v0.6.0 · Asset Zero-Copy · Multi-Agente",
+                text = "v0.7.0 · Asset Zero-Copy · Multi-Agente",
                 color = pal.accent,
                 fontSize = 12.sp,
                 modifier = Modifier.padding(horizontal = 12.dp),
@@ -672,12 +691,12 @@ private fun AppNavigationDrawer(
             )
             NavigationDrawerItem(
                 label = {
-                    val m = ui.settings.agentMode
-                    Text("Modo: ${m.title}")
+                    val active = ui.settings.agentMode == AgentMode.MULTI_AGENT
+                    Text(if (active) "Estudio Multi-Agente (Activo)" else "Estudio Multi-Agente")
                 },
                 icon = { Icon(Icons.Outlined.Groups, contentDescription = null) },
                 selected = false,
-                onClick = onToggleAgentMode,
+                onClick = onOpenMultiAgentStudio,
                 colors = itemColors,
             )
             NavigationDrawerItem(
@@ -1368,7 +1387,6 @@ private fun EngineSettingsSheet(
     ui: ChatUiState,
     onSelectPreset: (PerfPreset) -> Unit,
     onSelectGpuProfile: (GpuProfile) -> Unit,
-    onSelectAgentMode: (AgentMode) -> Unit,
     onUpdateSettings: ((EngineSettings) -> EngineSettings) -> Unit,
     onReloadModel: () -> Unit,
     onClose: () -> Unit,
@@ -1385,37 +1403,12 @@ private fun EngineSettingsSheet(
             .navigationBarsPadding(),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        Text("Ajustes del Motor Asset", color = pal.text, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+        Text("Ajustes del Motor (Chat Individual)", color = pal.text, fontSize = 18.sp, fontWeight = FontWeight.Bold)
         Text(
-            text = "Zero-Copy Asset (--no-repack, KV q4_0, Flash-Attn, KV unificado, POSIX_FADV_RANDOM).",
+            text = "Zero-Copy Asset (--no-repack, KV q4_0, Flash-Attn, POSIX_FADV_RANDOM). Para roles encadenados usa 'Estudio Multi-Agente' en el menú.",
             color = pal.muted,
             fontSize = 12.sp,
         )
-
-        // Modo Multi-Agente
-        Text("Orquestación de Agentes (misma RAM Zero-Copy)", color = pal.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            AgentMode.entries.forEach { mode ->
-                val selected = s.agentMode == mode
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = if (selected) pal.accent.copy(alpha = 0.2f) else pal.card,
-                    border = BorderStroke(1.dp, if (selected) pal.accent else pal.border),
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable { onSelectAgentMode(mode) },
-                ) {
-                    Column(modifier = Modifier.padding(10.dp)) {
-                        Text(mode.title, color = if (selected) pal.accent else pal.text, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                        Text(mode.subtitle, color = pal.muted, fontSize = 10.5.sp)
-                    }
-                }
-            }
-        }
 
         // Ventana de contexto 2K..32K
         Text("Ventana de contexto (limitada al máximo del modelo)", color = pal.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
@@ -1443,8 +1436,14 @@ private fun EngineSettingsSheet(
             }
         }
 
-        // Perfil GPU Vulkan Híbrido (evita congelar Android en TB321FU)
-        Text("Aceleración CPU / GPU Vulkan (Híbrido recomendado)", color = pal.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        // Perfil GPU Vulkan Híbrido (con prueba aislada anti-crash en subproceso)
+        Text("Aceleración CPU / GPU Vulkan (Prueba segura anti-crash)", color = pal.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        Text(
+            text = "Estado GPU: ${ui.gpuProbeStatus}",
+            color = pal.muted,
+            fontSize = 11.5.sp,
+            fontFamily = FontFamily.Monospace,
+        )
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1566,6 +1565,7 @@ private fun AppSettingsSheet(
     onSelectTheme: (AppThemeMode) -> Unit,
     onToggleWeb: (Boolean) -> Unit,
     onToggleShell: (Boolean) -> Unit,
+    onSelectApprovalPolicy: (ToolApprovalPolicy) -> Unit,
     onToggleAutoTts: (Boolean) -> Unit,
     onRequestBatteryUnrestricted: () -> Unit,
     onClose: () -> Unit,
@@ -1621,11 +1621,36 @@ private fun AppSettingsSheet(
             onCheckedChange = onToggleShell,
         )
         ToggleRow(
-            title = "Acceso Web Autónomo del Modelo",
-            subtitle = "El modelo puede buscar en internet o leer URLs cuando necesite datos actuales",
+            title = "Acceso Web Autónomo (y comando `web` en Shell)",
+            subtitle = "El modelo puede buscar en internet o usar `web \"url\"` desde el shell",
             checked = ui.webEnabled,
             onCheckedChange = onToggleWeb,
         )
+
+        // Política de confirmación para Shell y Web
+        Text("Confirmación al ejecutar Shell o Web", color = pal.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            ToolApprovalPolicy.entries.forEach { policy ->
+                val selected = ui.toolApprovalPolicy == policy
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (selected) pal.accent.copy(alpha = 0.2f) else pal.card,
+                    border = BorderStroke(1.dp, if (selected) pal.accent else pal.border),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { onSelectApprovalPolicy(policy) },
+                ) {
+                    Text(
+                        text = policy.label,
+                        color = if (selected) pal.accent else pal.text,
+                        fontSize = 12.5.sp,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    )
+                }
+            }
+        }
         ToggleRow(
             title = "Lectura automática por voz (TTS)",
             subtitle = "Lee en voz alta la respuesta final al terminar",

@@ -6,6 +6,7 @@ import android.os.PowerManager
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.matrixsinergy.app.engine.AgentMode
+import com.matrixsinergy.app.engine.AgentRoleConfig
 import com.matrixsinergy.app.engine.AttachmentItem
 import com.matrixsinergy.app.engine.EngineHolder
 import com.matrixsinergy.app.engine.EngineSettings
@@ -14,6 +15,8 @@ import com.matrixsinergy.app.engine.GpuProfile
 import com.matrixsinergy.app.engine.ModelDescriptor
 import com.matrixsinergy.app.engine.NativeEngine
 import com.matrixsinergy.app.engine.PerfPreset
+import com.matrixsinergy.app.engine.ToolApprovalPolicy
+import com.matrixsinergy.app.engine.defaultMultiAgentRoles
 import com.matrixsinergy.app.service.ModelOrchestratorService
 import com.matrixsinergy.app.storage.AppPrefs
 import com.matrixsinergy.app.storage.AppThemeMode
@@ -22,6 +25,8 @@ import com.matrixsinergy.app.storage.ChatRepository
 import com.matrixsinergy.app.storage.LocalAssetPack
 import com.matrixsinergy.app.storage.SavedChatSummary
 import com.matrixsinergy.app.tools.AttachmentHelper
+import com.matrixsinergy.app.tools.ShellOutputLine
+import com.matrixsinergy.app.tools.ShellRunState
 import com.matrixsinergy.app.tools.ShellTool
 import com.matrixsinergy.app.tools.SystemMonitor
 import com.matrixsinergy.app.tools.SystemTelemetry
@@ -50,20 +55,28 @@ data class ChatMessage(
     val isStreaming: Boolean = false,
     val failed: Boolean = false,
     val retryPrompt: String? = null,
+    // Campos para Shell en vivo / Confirmación de herramienta
+    val shellCommand: String? = null,
+    val isWebTool: Boolean = false,
+    val shellState: ShellRunState? = null,
+    val shellLines: List<ShellOutputLine> = emptyList(),
 )
 
 data class ChatUiState(
     val themeMode: AppThemeMode = AppThemeMode.MATRIX,
     val topology: String = "Inicializando motor Asset ARM64...",
+    val gpuProbeStatus: String = EngineHolder.gpuProbeStatusFlow.value,
     val telemetry: SystemTelemetry = SystemTelemetry(),
     val batteryUnrestricted: Boolean = false,
     val localAdbAvailable: Boolean = false,
     val gpuCrashReverted: Boolean = false,
     val webEnabled: Boolean = true,
     val shellEnabled: Boolean = true,
+    val toolApprovalPolicy: ToolApprovalPolicy = ToolApprovalPolicy.ASK_EVERY_TIME,
     val autoTtsEnabled: Boolean = false,
     val isSpeaking: Boolean = false,
     val settings: EngineSettings = EngineHolder.settingsFlow.value,
+    val multiAgentRoles: List<AgentRoleConfig> = EngineHolder.multiAgentRolesFlow.value,
     val activeModel: ModelDescriptor? = EngineHolder.activeModelFlow.value,
     val engineState: EngineState = EngineHolder.engineStateFlow.value,
     val messages: List<ChatMessage> = EngineHolder.messagesFlow.value,
@@ -126,10 +139,13 @@ class ChatViewModel : ViewModel() {
                     theme = AppPrefs.getTheme(ctx),
                     webEnabled = AppPrefs.isWebEnabled(ctx),
                     shellEnabled = AppPrefs.isShellEnabled(ctx),
+                    approvalPolicy = AppPrefs.getToolApprovalPolicy(ctx),
                     autoTts = AppPrefs.isAutoTtsEnabled(ctx),
                     gpuProfile = AppPrefs.getGpuProfile(ctx),
                     agentMode = AppPrefs.getAgentMode(ctx),
+                    roles = AppPrefs.getMultiAgentRoles(ctx),
                     gpuCrashReverted = EngineHolder.gpuCrashRevertedFlow.value,
+                    gpuProbeStatus = eng.getGpuProbeStatus(),
                     localAdb = ShellTool.isLocalAdbAvailable(),
                     topology = eng.getTopologySummary(),
                     state = eng.getState(),
@@ -158,14 +174,18 @@ class ChatViewModel : ViewModel() {
                 )
             }
             EngineHolder.settingsFlow.value = baseSettings
+            EngineHolder.multiAgentRolesFlow.value = data.roles
+            EngineHolder.gpuProbeStatusFlow.value = data.gpuProbeStatus
 
             _uiState.update { cur ->
                 cur.copy(
                     themeMode = data.theme,
                     webEnabled = data.webEnabled,
                     shellEnabled = data.shellEnabled,
+                    toolApprovalPolicy = data.approvalPolicy,
                     autoTtsEnabled = data.autoTts,
                     gpuCrashReverted = data.gpuCrashReverted,
+                    gpuProbeStatus = data.gpuProbeStatus,
                     localAdbAvailable = data.localAdb,
                     topology = data.topology,
                     engineState = data.state,
@@ -177,6 +197,7 @@ class ChatViewModel : ViewModel() {
                     activeModel = existingModel,
                     messages = EngineHolder.messagesFlow.value,
                     settings = baseSettings,
+                    multiAgentRoles = data.roles,
                     isGenerating = EngineHolder.isGeneratingFlow.value,
                     statusBanner = EngineHolder.statusBannerFlow.value,
                 )
@@ -208,6 +229,16 @@ class ChatViewModel : ViewModel() {
         viewModelScope.launch {
             EngineHolder.statusBannerFlow.collect { b ->
                 _uiState.update { it.copy(statusBanner = b) }
+            }
+        }
+        viewModelScope.launch {
+            EngineHolder.gpuProbeStatusFlow.collect { s ->
+                _uiState.update { it.copy(gpuProbeStatus = s) }
+            }
+        }
+        viewModelScope.launch {
+            EngineHolder.multiAgentRolesFlow.collect { roles ->
+                _uiState.update { it.copy(multiAgentRoles = roles) }
             }
         }
     }
@@ -246,6 +277,12 @@ class ChatViewModel : ViewModel() {
         _uiState.update { it.copy(shellEnabled = enabled) }
     }
 
+    fun setToolApprovalPolicy(policy: ToolApprovalPolicy) {
+        val ctx = appContext ?: return
+        AppPrefs.setToolApprovalPolicy(ctx, policy)
+        _uiState.update { it.copy(toolApprovalPolicy = policy) }
+    }
+
     fun setAutoTtsEnabled(enabled: Boolean) {
         val ctx = appContext ?: return
         AppPrefs.setAutoTtsEnabled(ctx, enabled)
@@ -262,6 +299,37 @@ class ChatViewModel : ViewModel() {
         val ctx = appContext ?: return
         AppPrefs.setAgentMode(ctx, mode)
         updateSettings { it.copy(agentMode = mode) }
+    }
+
+    fun updateAgentRole(roleId: Int, transform: (AgentRoleConfig) -> AgentRoleConfig) {
+        val ctx = appContext ?: return
+        val updated = _uiState.value.multiAgentRoles.map { if (it.id == roleId) transform(it) else it }
+        AppPrefs.setMultiAgentRoles(ctx, updated)
+        EngineHolder.multiAgentRolesFlow.value = updated
+    }
+
+    fun resetAgentRoles() {
+        val ctx = appContext ?: return
+        val defs = defaultMultiAgentRoles()
+        AppPrefs.setMultiAgentRoles(ctx, defs)
+        EngineHolder.multiAgentRolesFlow.value = defs
+    }
+
+    fun approveTool(msgId: Long, allow: Boolean) {
+        EngineHolder.approveTool(msgId, allow)
+    }
+
+    fun sendShellInput(msgId: Long, text: String) {
+        EngineHolder.sendShellInput(msgId, text)
+    }
+
+    fun stopShell(msgId: Long) {
+        EngineHolder.stopShell(msgId)
+    }
+
+    fun rerunShell(msgId: Long, command: String) {
+        val ctx = appContext ?: return
+        EngineHolder.rerunShellCard(ctx, msgId, command, _uiState.value.webEnabled)
     }
 
     fun speakText(text: String) {
@@ -445,6 +513,7 @@ class ChatViewModel : ViewModel() {
         res: Result<ModelDescriptor>,
     ) {
         service?.releaseWakeLock()
+        EngineHolder.gpuProbeStatusFlow.value = eng.getGpuProbeStatus()
         res.onSuccess { desc ->
             val savedMsgs = withContext(Dispatchers.IO) {
                 ChatRepository.loadChat(context, desc.displayName)
@@ -512,14 +581,25 @@ class ChatViewModel : ViewModel() {
         }
         _uiState.update { it.copy(pendingAttachments = emptyList()) }
 
-        // Atajo manual opcional /sh
+        // Atajo manual /sh (en tarjeta interactiva en vivo)
         if (clean.startsWith("/sh ") || clean == "/sh") {
             val cmd = clean.removePrefix("/sh").trim()
-            runManualShell(ctx, cmd)
+            val userMsg = ChatMessage(id = EngineHolder.nextMsgId(), isUser = true, content = "/sh $cmd", retryPrompt = "/sh $cmd")
+            val outId = EngineHolder.nextMsgId()
+            val card = ChatMessage(
+                id = outId,
+                isUser = false,
+                agentRole = "Shell en vivo",
+                shellCommand = cmd,
+                shellState = ShellRunState.RUNNING,
+                isStreaming = true,
+            )
+            EngineHolder.messagesFlow.update { it + userMsg + card }
+            EngineHolder.rerunShellCard(ctx, outId, cmd, _uiState.value.webEnabled)
             return
         }
 
-        // Atajo manual opcional /web
+        // Atajo manual /web
         if (clean.startsWith("/web ") || clean == "/web") {
             val query = clean.removePrefix("/web").trim()
             runManualWeb(ctx, query)
@@ -554,30 +634,11 @@ class ChatViewModel : ViewModel() {
             retryPayload = clean,
             shellEnabled = _uiState.value.shellEnabled,
             webEnabled = _uiState.value.webEnabled,
+            approvalPolicy = _uiState.value.toolApprovalPolicy,
             onFinishedSpeak = { finalTxt ->
                 if (_uiState.value.autoTtsEnabled) speakText(finalTxt)
             },
         )
-    }
-
-    private fun runManualShell(ctx: Context, cmd: String) {
-        val userMsg = ChatMessage(id = EngineHolder.nextMsgId(), isUser = true, content = "/sh $cmd", retryPrompt = "/sh $cmd")
-        val outId = EngineHolder.nextMsgId()
-        val pending = ChatMessage(id = outId, isUser = false, agentRole = "Shell Local", content = "Ejecutando `$cmd`...", isStreaming = true)
-        EngineHolder.messagesFlow.update { it + userMsg + pending }
-        EngineHolder.engineScope.launch {
-            val res = ShellTool.runCommand(cmd, ctx.filesDir)
-            EngineHolder.messagesFlow.update { list ->
-                list.map {
-                    if (it.id == outId) it.copy(
-                        content = "```sh\n$ $cmd\n${res.output}\n```",
-                        stats = "Shell · exit ${res.exitCode}",
-                        isStreaming = false,
-                    ) else it
-                }
-            }
-            persistCurrentChat()
-        }
     }
 
     private fun runManualWeb(ctx: Context, query: String) {
@@ -609,6 +670,7 @@ class ChatViewModel : ViewModel() {
                     retryPayload = "/web $query",
                     shellEnabled = _uiState.value.shellEnabled,
                     webEnabled = _uiState.value.webEnabled,
+                    approvalPolicy = _uiState.value.toolApprovalPolicy,
                     onFinishedSpeak = { finalTxt ->
                         if (_uiState.value.autoTtsEnabled) speakText(finalTxt)
                     },
@@ -684,10 +746,13 @@ class ChatViewModel : ViewModel() {
         val theme: AppThemeMode,
         val webEnabled: Boolean,
         val shellEnabled: Boolean,
+        val approvalPolicy: ToolApprovalPolicy,
         val autoTts: Boolean,
         val gpuProfile: GpuProfile,
         val agentMode: AgentMode,
+        val roles: List<AgentRoleConfig>,
         val gpuCrashReverted: Boolean,
+        val gpuProbeStatus: String,
         val localAdb: Boolean,
         val topology: String,
         val state: EngineState,

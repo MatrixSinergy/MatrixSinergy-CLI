@@ -7,6 +7,7 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
@@ -29,6 +30,72 @@ namespace matrix {
 
 #ifdef MATRIX_WITH_LLAMA
 namespace {
+
+// Prueba aislada en subproceso hijo (fork) con timeout de 4s para verificar si el driver Vulkan
+// de este dispositivo es estable. Si el driver (ej. Mali con bug) hace SIGSEGV o se cuelga,
+// solo muere el subproceso hijo y la app Android NUNCA se cierra ni se congela.
+bool probeVulkanSafeFork(const std::string& vk_path, std::string* out_reason) {
+    if (::access(vk_path.c_str(), R_OK) != 0) {
+        if (out_reason) *out_reason = "libggml-vulkan.so no disponible";
+        return false;
+    }
+    pid_t pid = ::fork();
+    if (pid < 0) {
+        if (out_reason) *out_reason = "No se pudo aislar prueba GPU";
+        return false;
+    }
+    if (pid == 0) {
+        ::alarm(4);
+        auto* reg = ggml_backend_load(vk_path.c_str());
+        if (!reg) ::_exit(2);
+        bool found_gpu = false;
+        const size_t n = ggml_backend_dev_count();
+        for (size_t i = 0; i < n; ++i) {
+            auto* dev = ggml_backend_dev_get(i);
+            if (!dev) continue;
+            const auto t = ggml_backend_dev_type(dev);
+            if (t == GGML_BACKEND_DEVICE_TYPE_GPU || t == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                found_gpu = true;
+                break;
+            }
+        }
+        ::_exit(found_gpu ? 0 : 3);
+    }
+
+    int status = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    while (true) {
+        pid_t r = ::waitpid(pid, &status, WNOHANG);
+        if (r == pid) break;
+        if (r < 0) {
+            if (out_reason) *out_reason = "Error esperando prueba GPU";
+            return false;
+        }
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        if (ms > 4500) {
+            ::kill(pid, SIGKILL);
+            ::waitpid(pid, &status, 0);
+            if (out_reason) *out_reason = "GPU Vulkan no respondió (timeout aislado 4s)";
+            return false;
+        }
+        ::usleep(20000);
+    }
+
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        if (out_reason) *out_reason = "GPU Vulkan verificada OK";
+        return true;
+    }
+    if (WIFSIGNALED(status)) {
+        if (out_reason) {
+            *out_reason = "Driver GPU incompatible en este dispositivo (señal " +
+                          std::to_string(WTERMSIG(status)) + " aislada sin crash)";
+        }
+        return false;
+    }
+    if (out_reason) *out_reason = "Sin GPU Vulkan compatible detectada";
+    return false;
+}
 
 bool g_llama_abort_cb(void* data) {
     auto* flag = static_cast<std::atomic<bool>*>(data);
@@ -120,15 +187,22 @@ void MatrixEngine::initBackends(const std::string& backend_dir, bool allow_gpu) 
     std::lock_guard<std::mutex> lock(mutex_);
     if (!backend_dir.empty()) backend_dir_ = backend_dir;
     if (backends_loaded_) {
-        if (allow_gpu && !gpu_plugin_loaded_) {
-            // Cargar Vulkan bajo demanda si el usuario lo activo despues
+        if (allow_gpu && !gpu_plugin_loaded_ && !gpu_probe_attempted_) {
 #ifdef MATRIX_WITH_LLAMA
+            gpu_probe_attempted_ = true;
             if (!backend_dir_.empty()) {
                 const std::string vk_path = backend_dir_ + "/libggml-vulkan.so";
-                if (ggml_backend_load(vk_path.c_str()) != nullptr) {
-                    gpu_plugin_loaded_ = true;
-                    refreshAcceleratorsLocked();
+                std::string reason;
+                if (probeVulkanSafeFork(vk_path, &reason)) {
+                    if (ggml_backend_load(vk_path.c_str()) != nullptr) {
+                        gpu_plugin_loaded_ = true;
+                        gpu_probe_passed_ = true;
+                        refreshAcceleratorsLocked();
+                    }
                 }
+                std::lock_guard<std::mutex> il(info_mutex_);
+                gpu_probe_status_ = reason;
+                MLOGI("Sondeo GPU aislado: %s", reason.c_str());
             }
 #endif
         }
@@ -179,12 +253,21 @@ void MatrixEngine::initBackends(const std::string& backend_dir, bool allow_gpu) 
                 MLOGI("Mejor backend CPU cargado (score=%d): %s", best_score, best_path.c_str());
             }
         }
-        if (allow_gpu) {
+        if (allow_gpu && !gpu_probe_attempted_) {
+            gpu_probe_attempted_ = true;
             const std::string vk_path = backend_dir_ + "/libggml-vulkan.so";
-            if (ggml_backend_load(vk_path.c_str()) != nullptr) {
-                gpu_plugin_loaded_ = true;
-                MLOGI("Backend Vulkan GPU cargado bajo demanda");
+            std::string reason;
+            if (probeVulkanSafeFork(vk_path, &reason)) {
+                if (ggml_backend_load(vk_path.c_str()) != nullptr) {
+                    gpu_plugin_loaded_ = true;
+                    gpu_probe_passed_ = true;
+                    MLOGI("Backend Vulkan GPU verificado y cargado");
+                }
+            } else {
+                MLOGE("GPU Vulkan descartada de forma segura: %s", reason.c_str());
             }
+            std::lock_guard<std::mutex> il(info_mutex_);
+            gpu_probe_status_ = reason;
         }
     }
     if (!loaded_cpu) {
@@ -225,11 +308,24 @@ void MatrixEngine::refreshAcceleratorsLocked() {
             cpus += item;
         }
     }
+    std::string summary;
     if (!gpus.empty()) {
-        accelerators_summary_ = "GPU: " + gpus + " | CPU: " + topology_.summary;
+        summary = "GPU: " + gpus + " | CPU: " + topology_.summary;
     } else {
-        accelerators_summary_ = "CPU (" + (cpus.empty() ? "ARM64 NEON" : cpus) + ") | " + topology_.summary;
+        summary = "CPU (" + (cpus.empty() ? "ARM64 NEON" : cpus) + ") | " + topology_.summary;
     }
+    std::lock_guard<std::mutex> il(info_mutex_);
+    accelerators_summary_ = std::move(summary);
+}
+
+std::string MatrixEngine::acceleratorsSummary() const {
+    std::lock_guard<std::mutex> il(info_mutex_);
+    return accelerators_summary_;
+}
+
+std::string MatrixEngine::gpuProbeStatus() const {
+    std::lock_guard<std::mutex> il(info_mutex_);
+    return gpu_probe_status_;
 }
 
 void MatrixEngine::freeContextLocked() {
@@ -492,7 +588,9 @@ void MatrixEngine::updateRuntimeConfig(
         int32_t max_tokens,
         bool enable_thinking,
         const std::string& system_prompt) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    // Nunca bloquea el hilo principal/UI si el motor esta generando en segundo plano
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if (!lock.owns_lock()) return;
     config_.temperature = temperature;
     config_.top_p = top_p;
     config_.top_k = top_k;

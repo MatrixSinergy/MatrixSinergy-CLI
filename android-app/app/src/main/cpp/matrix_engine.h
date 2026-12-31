@@ -107,7 +107,8 @@ public:
     bool isUsingGpu() const { return active_gpu_layers_ > 0; }
     int32_t activeGpuLayers() const { return active_gpu_layers_; }
     int32_t modelTrainCtx() const { return model_train_ctx_; }
-    std::string acceleratorsSummary() const { return accelerators_summary_; }
+    std::string acceleratorsSummary() const;
+    std::string gpuProbeStatus() const;
 
 private:
 #ifdef MATRIX_WITH_LLAMA
@@ -133,13 +134,17 @@ private:
     bool backends_loaded_ = false;
     bool gpu_plugin_loaded_ = false;
     bool has_gpu_backend_ = false;
+    bool gpu_probe_attempted_ = false;
+    bool gpu_probe_passed_ = false;
     int32_t active_gpu_layers_ = 0;
     int32_t model_train_ctx_ = 8192;
     std::string backend_dir_;
     std::string accelerators_summary_;
+    std::string gpu_probe_status_ = "No probado";
     std::atomic<EngineState> state_{EngineState::ColdUnloaded};
     std::atomic<bool> cancel_flag_{false};
     std::mutex mutex_;
+    mutable std::mutex info_mutex_;
 };
 
 } // namespace matrix
