@@ -341,6 +341,7 @@ fun ChatScreen(
                 ui = ui,
                 onSelectPreset = { vm.selectPreset(it) },
                 onSelectGpuProfile = { vm.setGpuProfile(it) },
+                onToggleRepackTurbo = { vm.setRepackTurbo(it) },
                 onUpdateSettings = { vm.updateSettings(it) },
                 onReloadModel = {
                     showEngineSettings = false
@@ -666,7 +667,7 @@ private fun AppNavigationDrawer(
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
             )
             Text(
-                text = "v0.7.0 · Asset Zero-Copy · Multi-Agente",
+                text = "v0.8.0 · Asset Zero-Copy · GFM · Multi-Agente",
                 color = pal.accent,
                 fontSize = 12.sp,
                 modifier = Modifier.padding(horizontal = 12.dp),
@@ -978,7 +979,7 @@ private fun EdgeGalleryMessageItem(
             }
 
             if (msg.content.isNotEmpty()) {
-                MarkdownText(markdown = msg.content)
+                MarkdownText(markdown = msg.content, isStreaming = msg.isStreaming)
             } else if (msg.isStreaming && msg.thinking.isEmpty()) {
                 Text(
                     text = msg.liveProgress.ifEmpty { "Preparando tokens..." },
@@ -1387,6 +1388,7 @@ private fun EngineSettingsSheet(
     ui: ChatUiState,
     onSelectPreset: (PerfPreset) -> Unit,
     onSelectGpuProfile: (GpuProfile) -> Unit,
+    onToggleRepackTurbo: (Boolean) -> Unit,
     onUpdateSettings: ((EngineSettings) -> EngineSettings) -> Unit,
     onReloadModel: () -> Unit,
     onClose: () -> Unit,
@@ -1468,8 +1470,22 @@ private fun EngineSettingsSheet(
             }
         }
 
+        // Modo Asset: Zero-Copy Puro vs Turbo NEON (Repack ARM64)
+        ToggleRow(
+            title = "Turbo NEON (Repack ARM64 +30-45% tok/s)",
+            subtitle = if (s.repackWeights) {
+                "Activo: reempaqueta tensores para máxima velocidad CPU si sobra RAM"
+            } else {
+                "Desactivado (Zero-Copy Puro): mínima RAM anónima, ideal para 4 GB o modelos grandes"
+            },
+            checked = s.repackWeights,
+            onCheckedChange = onToggleRepackTurbo,
+        )
+
         if (ui.activeModel != null) {
-            val needsReload = ui.activeModel.nCtx != s.nCtx || ui.activeModel.gpuLayers != s.gpuProfile.layers
+            val needsReload = ui.activeModel.nCtx != s.nCtx ||
+                ui.activeModel.gpuLayers != s.gpuProfile.layers ||
+                ui.activeModel.repackWeights != s.repackWeights
             if (needsReload) {
                 Button(
                     onClick = onReloadModel,
@@ -1479,7 +1495,7 @@ private fun EngineSettingsSheet(
                 ) {
                     Icon(Icons.Outlined.Refresh, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Aplicar contexto / GPU y recargar modelo", color = Color.White)
+                    Text("Aplicar cambios y recargar modelo", color = Color.White)
                 }
             }
         }

@@ -117,6 +117,11 @@ object AppPrefs {
         sp(context).edit().putInt("gpu_layers", profile.layers).apply()
     }
 
+    fun isRepackTurboEnabled(context: Context): Boolean = sp(context).getBoolean("repack_turbo_neon", false)
+    fun setRepackTurboEnabled(context: Context, v: Boolean) {
+        sp(context).edit().putBoolean("repack_turbo_neon", v).apply()
+    }
+
     fun markGpuProbePending(context: Context, pending: Boolean) {
         sp(context).edit().putBoolean("gpu_probe_pending", pending).commit()
     }

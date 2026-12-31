@@ -89,6 +89,7 @@ class NativeEngine {
         nUbatch: Int,
         threadsOverride: Int,
         gpuLayers: Int,
+        repackWeights: Boolean,
         enableThinking: Boolean,
         kvType: String,
         temperature: Float,
@@ -210,6 +211,7 @@ class NativeEngine {
                 nUbatch = s.nUbatch,
                 threadsOverride = s.threadsOverride,
                 gpuLayers = reqLayers,
+                repackWeights = s.repackWeights,
                 enableThinking = s.enableThinking,
                 kvType = s.kvType,
                 temperature = s.temperature,
@@ -248,6 +250,7 @@ class NativeEngine {
                     nCtx = effCtx,
                     trainCtx = trainCtx,
                     gpuLayers = gpuLayers,
+                    repackWeights = s.repackWeights,
                 )
             )
         } else {

@@ -146,6 +146,7 @@ data class EngineSettings(
     val nUbatch: Int = 128,
     val threadsOverride: Int = 0,
     val gpuProfile: GpuProfile = GpuProfile.CPU_ONLY,
+    val repackWeights: Boolean = false,
     val agentMode: AgentMode = AgentMode.SINGLE,
     val enableThinking: Boolean = true,
     val kvType: String = "q4_0",
@@ -169,6 +170,7 @@ data class ModelDescriptor(
     val nCtx: Int = 4096,
     val trainCtx: Int = 4096,
     val gpuLayers: Int = 0,
+    val repackWeights: Boolean = false,
 ) {
     val usedGpu: Boolean get() = gpuLayers > 0
 }

@@ -50,7 +50,7 @@ JNIEXPORT jstring JNICALL
 Java_com_matrixsinergy_app_engine_NativeEngine_nativeLoadFromFd(
         JNIEnv* env, jobject,
         jint fd, jint nCtx, jint nBatch, jint nUbatch,
-        jint threadsOverride, jint gpuLayers, jboolean enableThinking,
+        jint threadsOverride, jint gpuLayers, jboolean repackWeights, jboolean enableThinking,
         jstring jKvType, jfloat temperature, jfloat topP, jint topK,
         jfloat repeatPenalty, jint maxTokens, jstring jSystemPrompt,
         jobject progressCb) {
@@ -60,6 +60,7 @@ Java_com_matrixsinergy_app_engine_NativeEngine_nativeLoadFromFd(
     cfg.n_ubatch = nUbatch;
     cfg.threads_override = threadsOverride;
     cfg.gpu_layers = gpuLayers;
+    cfg.repack_weights = (repackWeights == JNI_TRUE);
     cfg.enable_thinking = (enableThinking == JNI_TRUE);
     cfg.kv_type = jstrToStd(env, jKvType);
     if (cfg.kv_type.empty()) cfg.kv_type = "q4_0";

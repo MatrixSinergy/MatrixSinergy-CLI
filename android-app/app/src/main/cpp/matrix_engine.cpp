@@ -7,6 +7,8 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
@@ -490,9 +492,10 @@ bool MatrixEngine::loadFromFd(
         return false;
     }
 
-    // Hint al kernel Linux para acceso aleatorio sin readahead excesivo (clave en 3-4GB eMMC)
-#ifdef POSIX_FADV_RANDOM
-    ::posix_fadvise(use_fd, static_cast<off_t>(p.data_offset), static_cast<off_t>(p.data_size), POSIX_FADV_RANDOM);
+    // Streaming secuencial por capas: permite al kernel Linux hacer prefetch de la capa N+1
+    // mientras la CPU calcula la capa N (elimina micro-frenos por page faults de 4KB).
+#ifdef POSIX_FADV_SEQUENTIAL
+    ::posix_fadvise(use_fd, static_cast<off_t>(p.data_offset), static_cast<off_t>(p.data_size), POSIX_FADV_SEQUENTIAL);
 #endif
 
     // Seleccion explicita de dispositivos: CPU puro por defecto, o Vulkan GPU hibrido/total
@@ -515,7 +518,8 @@ bool MatrixEngine::loadFromFd(
         mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
         mparams.lazy_mode = LLAMA_LAZY_MODE_ON;
         mparams.check_tensors = false;
-        mparams.use_extra_bufts = false;
+        // Zero-Copy puro (false) ahorra RAM maxima; Turbo NEON (true) reempaqueta Q4_0/Q4_K para +30-45% tok/s si sobra RAM
+        mparams.use_extra_bufts = cfg.repack_weights;
         mparams.progress_callback = g_llama_progress_cb;
         mparams.progress_callback_user_data = &prog_bridge;
         return llama_model_load_from_file_ptr(fp, mparams);
@@ -625,6 +629,10 @@ void MatrixEngine::setHistory(const std::vector<std::pair<std::string, std::stri
 }
 
 bool MatrixEngine::generateStream(const std::string& prompt, const StreamCallbacks& cb) {
+    // Prioridad amigable con el Main Thread de Android (evita ANR/congelamiento en tareas pesadas en TB350FU)
+#ifdef __ANDROID__
+    ::setpriority(PRIO_PROCESS, static_cast<id_t>(::gettid()), 5);
+#endif
     std::lock_guard<std::mutex> lock(mutex_);
 
     cancel_flag_.store(false, std::memory_order_release);

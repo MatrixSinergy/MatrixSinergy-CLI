@@ -142,6 +142,7 @@ class ChatViewModel : ViewModel() {
                     approvalPolicy = AppPrefs.getToolApprovalPolicy(ctx),
                     autoTts = AppPrefs.isAutoTtsEnabled(ctx),
                     gpuProfile = AppPrefs.getGpuProfile(ctx),
+                    repackTurbo = AppPrefs.isRepackTurboEnabled(ctx),
                     agentMode = AppPrefs.getAgentMode(ctx),
                     roles = AppPrefs.getMultiAgentRoles(ctx),
                     gpuCrashReverted = EngineHolder.gpuCrashRevertedFlow.value,
@@ -161,6 +162,7 @@ class ChatViewModel : ViewModel() {
             val baseSettings = if (existingModel != null) {
                 EngineHolder.settingsFlow.value.copy(
                     gpuProfile = data.gpuProfile,
+                    repackWeights = data.repackTurbo,
                     agentMode = data.agentMode,
                 )
             } else {
@@ -170,6 +172,7 @@ class ChatViewModel : ViewModel() {
                     nBatch = data.autoPreset.nBatch,
                     nUbatch = data.autoPreset.nUbatch,
                     gpuProfile = data.gpuProfile,
+                    repackWeights = data.repackTurbo,
                     agentMode = data.agentMode,
                 )
             }
@@ -293,6 +296,12 @@ class ChatViewModel : ViewModel() {
         val ctx = appContext ?: return
         AppPrefs.setGpuProfile(ctx, profile)
         updateSettings { it.copy(gpuProfile = profile) }
+    }
+
+    fun setRepackTurbo(enabled: Boolean) {
+        val ctx = appContext ?: return
+        AppPrefs.setRepackTurboEnabled(ctx, enabled)
+        updateSettings { it.copy(repackWeights = enabled) }
     }
 
     fun setAgentMode(mode: AgentMode) {
@@ -749,6 +758,7 @@ class ChatViewModel : ViewModel() {
         val approvalPolicy: ToolApprovalPolicy,
         val autoTts: Boolean,
         val gpuProfile: GpuProfile,
+        val repackTurbo: Boolean,
         val agentMode: AgentMode,
         val roles: List<AgentRoleConfig>,
         val gpuCrashReverted: Boolean,
