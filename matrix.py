@@ -34,6 +34,15 @@ try:
     import matrix_ri as ri
 except Exception:
     ri = None
+    _ri_py = os.path.expanduser("~/matrix-ri-core/python")
+    if os.path.isdir(_ri_py) and _ri_py not in sys.path:
+        sys.path.insert(0, _ri_py)
+    try:
+        import matrix_ri_ffi as _ri_ffi
+        if all(hasattr(_ri_ffi, k) for k in ("ESTADO_MRI", "cargar_o_iniciar", "_obtener_emb")):
+            ri = _ri_ffi
+    except Exception:
+        ri = None
 
 APP_NAME = "MatrixSinergy CLI"
 VERSION = "3.0"
@@ -1569,22 +1578,354 @@ def cmd_ri(cfg, rest):
         print("uso: matrix ri [status | test <frase> | ask <RI> <frase> | auto <frase> | train <RI> <frase> | reset]")
 
 
+def _cfg_set_path(cfg, path, raw):
+    parts = [x.strip() for x in path.split(".") if x.strip()]
+    if not parts:
+        return False, "Ruta vacia"
+    cur = cfg
+    for k in parts[:-1]:
+        if not isinstance(cur.get(k), dict):
+            cur[k] = {}
+        cur = cur[k]
+    key = parts[-1]
+    if key == "thinking":
+        low = raw.strip().lower()
+        if low in ("auto", "true", "false"):
+            cur[key] = "auto" if low == "auto" else (low == "true")
+            return True, f"{path} = {cur[key]!r}"
+        return False, "thinking acepta: auto | true | false"
+    old = cur.get(key)
+    s = raw.strip()
+    if isinstance(old, bool):
+        low = s.lower()
+        if low in ("1", "true", "yes", "si", "on"):
+            val = True
+        elif low in ("0", "false", "no", "off"):
+            val = False
+        else:
+            return False, "Esperado booleano (true/false)"
+    elif isinstance(old, int) and not isinstance(old, bool):
+        val = int(s)
+    elif isinstance(old, float):
+        val = float(s)
+    elif isinstance(old, list):
+        val = json.loads(s) if s.startswith("[") else [x.strip() for x in s.split(",") if x.strip()]
+    else:
+        if s.startswith("[") or s.startswith("{"):
+            try:
+                val = json.loads(s)
+            except Exception:
+                val = s
+        else:
+            val = s
+    cur[key] = val
+    return True, f"{path} = {val!r}"
+
+
+def _cfg_save_atomic(cfg):
+    cfg_dir = os.path.dirname(CFG_PATH) or os.path.expanduser("~/.matrix")
+    os.makedirs(cfg_dir, exist_ok=True)
+    tmp = CFG_PATH + ".tmp"
+    payload = json.dumps(cfg, indent=2, ensure_ascii=False) + "\n"
+    json.loads(payload)
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(payload)
+    os.replace(tmp, CFG_PATH)
+
+
+def _read_key():
+    import termios, tty
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setraw(fd)
+        ch = sys.stdin.read(1)
+        if ch == "\x1b":
+            seq = sys.stdin.read(2)
+            if seq == "[A":
+                return "UP"
+            if seq == "[B":
+                return "DOWN"
+            if seq == "[C":
+                return "RIGHT"
+            if seq == "[D":
+                return "LEFT"
+            return "ESC"
+        if ch in ("\r", "\n"):
+            return "ENTER"
+        if ch == " ":
+            return "SPACE"
+        if ch == "\x03":
+            return "CTRL_C"
+        return ch.lower()
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def _tui_prompt(title, current_val):
+    sys.stdout.write("\x1b[?1049l\x1b[?25h")
+    sys.stdout.flush()
+    print(f"{title} (actual: {current_val!r})")
+    raw = input("Nuevo valor (Enter cancelar): ").strip()
+    sys.stdout.write("\x1b[?1049h\x1b[?25l")
+    sys.stdout.flush()
+    return raw
+
+
+def _tui_diff(cfg):
+    import difflib
+    sys.stdout.write("\x1b[?1049l\x1b[?25h")
+    sys.stdout.flush()
+    try:
+        disk = json.loads(open(CFG_PATH, encoding="utf-8").read())
+        a = (json.dumps(disk, indent=2, ensure_ascii=False) + "\n").splitlines(True)
+    except Exception as e:
+        a = [f"# error leyendo disco: {e}\n"]
+    b = (json.dumps(cfg, indent=2, ensure_ascii=False) + "\n").splitlines(True)
+    diff = "".join(difflib.unified_diff(a, b, fromfile="disco", tofile="memoria"))
+    print(diff or "(sin diferencias respecto a disco)")
+    input("\nEnter para volver...")
+    sys.stdout.write("\x1b[?1049h\x1b[?25l")
+    sys.stdout.flush()
+
+
+def _cfg_get_path(cfg, path, default=None):
+    cur = cfg
+    for k in path.split("."):
+        if not isinstance(cur, dict) or k not in cur:
+            return default
+        cur = cur[k]
+    return cur
+
+
+def _cfg_entries(section, cfg):
+    if section == "local":
+        return [
+            ("model", "model", "str"),
+            ("local.bin", "local.bin", "str"),
+            ("local.host", "local.host", "str"),
+            ("local.port", "local.port", "int"),
+            ("local.ctx", "local.ctx", "int"),
+            ("local.threads", "local.threads", "int"),
+            ("local.start_timeout", "local.start_timeout", "int"),
+            ("local.dirs", "local.dirs", "list_csv"),
+            ("local.extra_args", "local.extra_args", "list_json"),
+            ("preset: vk-ub4", "local.extra_args", "preset_vk_ub4"),
+            ("preset: vk-ub128+emb", "local.extra_args", "preset_vk_emb"),
+            ("preset: cpu-ub128", "local.extra_args", "preset_cpu"),
+        ]
+    if section == "assetpack":
+        return [
+            (f"assetpack.{k}", f"assetpack.{k}", t)
+            for k, t in [
+                ("dir", "str"), ("orchestrator", "str"), ("sock", "str"),
+                ("ctx", "int"), ("threads", "int"), ("idle_sleep", "int"),
+                ("cold_sleep", "int"), ("kv_type", "str"),
+            ]
+        ]
+    if section == "api":
+        rows = []
+        for prov in ("openrouter", "deepseek"):
+            for k in ("base_url", "key_file", "model"):
+                p_key = f"api.{prov}.{k}"
+                rows.append((p_key, p_key, "str"))
+        return rows
+    if section == "guardian":
+        return [
+            (f"guardian.{k}", f"guardian.{k}", t)
+            for k, t in [
+                ("enabled", "bool"), ("root", "bool"), ("wakelock", "bool"),
+                ("autorestart", "bool"), ("interval", "int"), ("umbral", "int"),
+                ("critico", "int"), ("swappiness", "int"), ("drop_caches", "bool"),
+                ("pesados", "list_csv"), ("log", "str"),
+            ]
+        ]
+    if section == "policy":
+        return [
+            (f"policy.{k}", f"policy.{k}", t)
+            for k, t in [
+                ("auto_approve", "bool"), ("max_iter", "int"), ("max_out", "int"),
+                ("timeout", "int"), ("max_tokens", "int"), ("temperature", "float"),
+                ("thinking", "thinking"),
+            ]
+        ]
+    if section == "ri":
+        return [
+            ("ri.emb_url", "ri.emb_url", "str"),
+            ("ri.min_turnos", "ri.min_turnos", "int"),
+            ("ri.min_conf", "ri.min_conf", "float"),
+            ("ri.explorar_cada", "ri.explorar_cada", "int"),
+            ("ri.bloquear_estricto", "ri.bloquear_estricto", "bool"),
+            ("ri.semillas", "ri.semillas", "list_json"),
+            ("quitar ri.emb_url", "ri.emb_url", "del_key"),
+        ]
+    return []
+
+
+def _cfg_toggle_or_edit(cfg, path, typ, status_box):
+    if typ == "preset_vk_ub4":
+        cfg.setdefault("local", {})["extra_args"] = ["-ngl", "99", "-np", "1", "-b", "128", "-ub", "4"]
+        status_box[0] = "Preset Vulkan -ub 4 cargado (sin guardar)"
+        return
+    if typ == "preset_vk_emb":
+        cfg.setdefault("local", {})["extra_args"] = ["-ngl", "99", "-np", "1", "-b", "128", "-ub", "128", "--embeddings", "--pooling", "mean"]
+        status_box[0] = "Preset Vulkan -ub 128 + emb cargado (sin guardar)"
+        return
+    if typ == "preset_cpu":
+        cfg.setdefault("local", {})["extra_args"] = ["-ngl", "0", "-np", "1", "-b", "128", "-ub", "128"]
+        status_box[0] = "Preset CPU -ngl 0 cargado (sin guardar)"
+        return
+    if typ == "del_key":
+        parts = path.split(".")
+        cur = cfg
+        for k in parts[:-1]:
+            cur = cur.get(k, {})
+        if isinstance(cur, dict) and parts[-1] in cur:
+            cur.pop(parts[-1])
+            status_box[0] = f"Eliminado {path} (sin guardar)"
+        return
+
+    parts = path.split(".")
+    cur = cfg
+    for k in parts[:-1]:
+        cur = cur.setdefault(k, {})
+    key = parts[-1]
+    old = cur.get(key)
+
+    if typ == "bool":
+        cur[key] = not bool(old)
+        status_box[0] = f"{path} -> {cur[key]!r}"
+        return
+    if typ == "thinking":
+        order = ["auto", True, False]
+        idx = order.index(old) if old in order else 0
+        cur[key] = order[(idx + 1) % len(order)]
+        status_box[0] = f"{path} -> {cur[key]!r}"
+        return
+
+    raw = _tui_prompt(path, old)
+    if not raw:
+        status_box[0] = "Edicion cancelada"
+        return
+    try:
+        if typ == "int":
+            cur[key] = int(raw)
+        elif typ == "float":
+            cur[key] = float(raw)
+        elif typ == "list_csv":
+            cur[key] = [x.strip() for x in raw.split(",") if x.strip()]
+        elif typ == "list_json":
+            val = json.loads(raw)
+            if not isinstance(val, list):
+                raise ValueError("Debe ser lista JSON")
+            cur[key] = val
+        else:
+            cur[key] = raw
+        status_box[0] = f"{path} -> {cur[key]!r}"
+    except Exception as e:
+        status_box[0] = f"Error: {e}"
+
+
 def cmd_config(cfg, args):
     if args and args[0] == "set" and len(args) >= 3:
-        path, val = args[1], " ".join(args[2:])
-        cur = cfg
-        keys = path.split(".")
-        for k in keys[:-1]:
-            cur = cur.setdefault(k, {})
-        try:
-            cur[keys[-1]] = json.loads(val)
-        except Exception:
-            cur[keys[-1]] = val
-        save_cfg(cfg)
-        print("config: %s = %s" % (path, cur[keys[-1]]))
-    else:
+        ok, msg = _cfg_set_path(cfg, args[1], " ".join(args[2:]))
+        print(("OK: " if ok else "Error: ") + msg)
+        if ok:
+            _cfg_save_atomic(cfg)
+            POLICY.update(cfg.get("policy", {}))
+        return
+    if args and args[0] == "show":
         print(json.dumps(cfg, indent=2, ensure_ascii=False))
+        return
 
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        print(json.dumps(cfg, indent=2, ensure_ascii=False))
+        return
+
+    tabs = [
+        ("local", "Local/VK"),
+        ("assetpack", "AssetPack"),
+        ("api", "APIs"),
+        ("guardian", "Guardian"),
+        ("policy", "Policy"),
+        ("ri", "RI"),
+    ]
+    tab_idx = 0
+    row_idx = 0
+    dirty = False
+    status = ["Flechas: mover/pestana | Enter/Space: editar/toggle | s: guardar | d: diff | q: salir"]
+
+    sys.stdout.write("\x1b[?1049h\x1b[?25l")
+    sys.stdout.flush()
+    try:
+        while True:
+            sec_key, _ = tabs[tab_idx]
+            rows = _cfg_entries(sec_key, cfg)
+            if row_idx >= len(rows):
+                row_idx = max(0, len(rows) - 1)
+
+            mark = "*" if dirty else ""
+            lines = [
+                f"\x1b[H\x1b[2J\x1b[1;36mMatrixSinergy Config TUI{mark}\x1b[0m  {CFG_PATH}",
+                "  " + "  ".join(
+                    (f"\x1b[7m {lbl} \x1b[0m" if i == tab_idx else f"[{lbl}]")
+                    for i, (_, lbl) in enumerate(tabs)
+                ),
+                "-" * 72,
+            ]
+            for i, (label, path, typ) in enumerate(rows):
+                val = _cfg_get_path(cfg, path, "<unset>")
+                val_s = json.dumps(val, ensure_ascii=False) if isinstance(val, (list, dict)) else repr(val)
+                if len(val_s) > 38:
+                    val_s = val_s[:35] + "..."
+                prefix = "\x1b[7m> " if i == row_idx else "  "
+                suffix = "\x1b[0m" if i == row_idx else ""
+                lines.append(f"{prefix}{label:24s} {val_s}{suffix}")
+            lines.append("-" * 72)
+            lines.append(f"Estado: {status[0]}")
+            sys.stdout.write("\r\n".join(lines) + "\r\n")
+            sys.stdout.flush()
+
+            before = json.dumps(cfg, sort_keys=True)
+            key = _read_key()
+            if key in ("q", "ESC", "CTRL_C"):
+                if dirty:
+                    ans = _tui_prompt("Cambios sin guardar. Escribir 's' para guardar antes de salir", "no")
+                    if ans.lower() == "s":
+                        _cfg_save_atomic(cfg)
+                        POLICY.update(cfg.get("policy", {}))
+                break
+            if key == "UP":
+                row_idx = (row_idx - 1) % max(1, len(rows))
+            elif key == "DOWN":
+                row_idx = (row_idx + 1) % max(1, len(rows))
+            elif key == "LEFT":
+                tab_idx = (tab_idx - 1) % len(tabs)
+                row_idx = 0
+            elif key == "RIGHT":
+                tab_idx = (tab_idx + 1) % len(tabs)
+                row_idx = 0
+            elif key in ("ENTER", "SPACE") and rows:
+                label, path, typ = rows[row_idx]
+                _cfg_toggle_or_edit(cfg, path, typ, status)
+            elif key == "s":
+                _cfg_save_atomic(cfg)
+                POLICY.update(cfg.get("policy", {}))
+                dirty = False
+                status[0] = f"Guardado en {CFG_PATH}"
+            elif key == "d":
+                _tui_diff(cfg)
+            elif key == "r":
+                cfg.clear()
+                cfg.update(load_cfg())
+                dirty = False
+                status[0] = "Recargado desde disco"
+
+            if json.dumps(cfg, sort_keys=True) != before:
+                dirty = True
+    finally:
+        sys.stdout.write("\x1b[?25h\x1b[?1049l")
+        sys.stdout.flush()
 
 LOGO_M = [
     "███▄   ▄███",
