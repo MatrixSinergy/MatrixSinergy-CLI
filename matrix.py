@@ -30,6 +30,11 @@ try:
 except Exception:
     mem = None
 
+try:
+    import matrix_ri as ri
+except Exception:
+    ri = None
+
 APP_NAME = "MatrixSinergy CLI"
 VERSION = "3.0"
 HOME = os.path.expanduser("~")
@@ -653,6 +658,8 @@ def _prop(k):
 
 def entorno(cfg, model, extra="", mode="native"):
     """Contexto enviado al modelo: quien es, como trabaja, y entorno real."""
+    if mode == "native":
+        return str(extra or "").strip()
     have = [t for t in ("python3", "git", "curl", "adb", "rg", "su", "tsu")
             if shutil.which(t)]
     try:
@@ -705,7 +712,6 @@ def entorno(cfg, model, extra="", mode="native"):
             dev, _prop("ro.build.version.release")),
         "- usuario: %s (uid %d), HOME=%s, cwd=%s" % (
             os.environ.get("USER", "?"), os.getuid(), HOME, os.getcwd()),
-        "- root: disponible; en bash usa 'su -c \"...\"' o bloque root",
         "- RAM: %s" % ram,
         "- disco: %s" % disk,
         "- modelo activo: %s" % model.get("spec", "?"),
@@ -973,15 +979,21 @@ class Out:
         return sp
 
 # ------------------------------------------------------------------- API ----
-def generar(msgs, model, cfg, native, ui):
+def generar(msgs, model, cfg, native, ui, allowed_tools=None, enable_thinking=True):
     """Una peticion en streaming. Devuelve dict con content/reason/calls/usage."""
-    payload = {"messages": msgs, "stream": True,
+    _msgs = [m for m in msgs if not (m.get("role") == "system" and not str(m.get("content", "")).strip())]
+    payload = {"messages": _msgs, "stream": True,
                "stream_options": {"include_usage": True},
                "temperature": cfg["policy"]["temperature"],
                "max_tokens": cfg["policy"]["max_tokens"]}
     if native:
-        payload["tools"] = TOOLS
-        payload["tool_choice"] = "auto"
+        _tools = (
+            TOOLS if allowed_tools is None
+            else [t for t in TOOLS if t.get("function", {}).get("name") in allowed_tools]
+        )
+        if _tools:
+            payload["tools"] = _tools
+            payload["tool_choice"] = "auto"
     active_conn = [None]
     if model["kind"] == "local":
         url = local_url(cfg, "/v1/chat/completions")
@@ -997,6 +1009,8 @@ def generar(msgs, model, cfg, native, ui):
     else:
         url, key, payload["model"] = model["url"], model["key"], model["model"]
         opener = _cancelable_opener(active_conn)
+    if not enable_thinking and model["kind"] in ("local", "pak"):
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
     headers = {"Content-Type": "application/json"}
     if key:
         headers["Authorization"] = "Bearer " + key
@@ -1009,7 +1023,7 @@ def generar(msgs, model, cfg, native, ui):
     interrupted = False
     ui.chars = 0
     content, reason, calls, usage = [], [], {}, None
-    sp = ui.spinner("Thinking")
+    sp = ui.spinner("Thinking" if enable_thinking else "Respondiendo")
     live = [False]
     resp = None
     in_tag_think = False
@@ -1195,9 +1209,48 @@ def sesion(msgs, model, cfg, native, ui):
                 break
         mem.flash_set(tarea=tarea[:400])
         mem.log("turno", modelo=model.get("spec"), tarea=tarea[:200])
+    _ri_info = None
+    _ri_pol = {"accion_codigo": "ninguna", "tools_permitidas": None, "en_dominio": True}
+    if ri:
+        _tarea = ""
+        for _m in reversed(msgs):
+            if _m.get("role") == "user":
+                _tarea = str(_m.get("content", "")).strip()
+                break
+        if _tarea:
+            try:
+                _ri_info = ri.analizar_turno(_tarea, auto=True, cfg=cfg)
+                _ri_pol = ri.evaluar_politica(_ri_info, cfg=cfg, tools_disponibles=[t["function"]["name"] for t in TOOLS])
+                if not QUIET:
+                    _act = ", ".join(
+                        f"{a['ri']}({a['confianza']:.2f})" for a in _ri_info["activos"]
+                    ) or "-"
+                    ui.line(col(
+                        "dim",
+                        f"  [RI-code] {_ri_info['estado']} | {_act} | "
+                        f"accion={_ri_info['accion']} | pol={_ri_pol['accion_codigo']} | think={'on' if _ri_pol.get('thinking', True) else 'off'}"
+                    ))
+                if mem:
+                    mem.log(
+                        "ri",
+                        estado=_ri_info["estado"],
+                        accion=_ri_info["accion"],
+                        activos=_ri_info["nombres"],
+                        confianza_max=round(_ri_info["confianza_max"], 3),
+                        pol=_ri_pol["accion_codigo"],
+                        prompt_modificado=False,
+                    )
+            except Exception as _e:
+                if mem:
+                    mem.log("ri_err", msg=str(_e)[:200])
+    _allowed_tools = _ri_pol.get("tools_permitidas")
+    _allowed_set = set(_allowed_tools) if _allowed_tools is not None else None
+    _pt = cfg.get("policy", {}).get("thinking", "auto")
+    _enable_think = bool(_ri_pol.get("thinking", True)) if _pt == "auto" else bool(_pt)
+    _ri_tools_usadas = []
     for _ in range(int(cfg["policy"]["max_iter"])):
         try:
-            r = generar(msgs, model, cfg, native, ui)
+            r = generar(msgs, model, cfg, native, ui, allowed_tools=_allowed_set, enable_thinking=_enable_think)
         except KeyboardInterrupt:
             ui.line(col("err", "■ Detenido por usuario (Ctrl+C)"))
             return
@@ -1230,6 +1283,13 @@ def sesion(msgs, model, cfg, native, ui):
                     for i, c in enumerate(tcs)]
             msgs.append(amsg)
             if not tcs:
+                if ri and _ri_info:
+                    try:
+                        _lr = ri.registrar_resultado(_ri_info, _ri_tools_usadas, cfg=cfg)
+                        if mem and _lr:
+                            mem.log("ri_learn", ris=_lr["ris"], tools=_lr["tools"])
+                    except Exception:
+                        pass
                 if mem:
                     mem.flash_set(ultima_respuesta=content[:400])
                     mem.flash_clear("tarea completada")
@@ -1242,6 +1302,19 @@ def sesion(msgs, model, cfg, native, ui):
                 except Exception:
                     args = {}
                 lbl = _tool_label(f["name"], args)
+                if _allowed_set is not None and f["name"] not in _allowed_set:
+                    res = json.dumps(
+                        {"ok": False, "error": "tool_disabled_by_ri", "tool": f["name"]},
+                        ensure_ascii=False,
+                    )
+                    if not QUIET:
+                        ui.line(col("dim", "  ⊘ bloqueada por RI: " + lbl))
+                    if mem:
+                        mem.log("ri_block", modo="native", nombre=f["name"],
+                                estado=_ri_info["estado"] if _ri_info else None)
+                    msgs.append({"role": "tool", "tool_call_id": c["id"],
+                                 "content": res})
+                    continue
                 ui.status("○ " + lbl + "...", True)
                 try:
                     res = ejecutar(f["name"], args)
@@ -1249,6 +1322,7 @@ def sesion(msgs, model, cfg, native, ui):
                     ui.erase()
                     ui.line(col("err", "■ Tool interrumpida (Ctrl+C): %s" % lbl))
                     return
+                _ri_tools_usadas.append(f["name"])
                 ui.line(col("ok", "● ") + col("tool", lbl))
                 if not QUIET and res.strip():
                     ui.line(col("dim", "  " + res[:300].replace("\n", " | ")))
@@ -1263,10 +1337,28 @@ def sesion(msgs, model, cfg, native, ui):
         msgs.append({"role": "assistant", "content": content})
         blocks = TEXT_BLOCK.findall(content)
         if not blocks:
+            if ri and _ri_info:
+                try:
+                    _lr = ri.registrar_resultado(_ri_info, _ri_tools_usadas, cfg=cfg)
+                    if mem and _lr:
+                        mem.log("ri_learn", ris=_lr["ris"], tools=_lr["tools"])
+                except Exception:
+                    pass
             if mem:
                 mem.flash_set(ultima_respuesta=content[:400])
                 mem.flash_clear("tarea completada")
                 mem.log("fin", motivo="respuesta_final")
+            return
+        if cfg.get("ri", {}).get("bloquear_estricto", False) and _allowed_set is not None and "run_shell" not in _allowed_set:
+            if not QUIET:
+                ui.line(col("dim", "  ⊘ %d bloque(s) shell omitidos por RI" % len(blocks)))
+            if mem:
+                mem.log("ri_block", modo="text", nombre="run_shell",
+                        bloques=len(blocks),
+                        estado=_ri_info["estado"] if _ri_info else None)
+                mem.flash_set(ultima_respuesta=content[:400])
+                mem.flash_clear("ri_block")
+                mem.log("fin", motivo="ri_block_run_shell")
             return
         out, rep = [], 0
         for tag, code in blocks[:6]:
@@ -1293,6 +1385,7 @@ def sesion(msgs, model, cfg, native, ui):
                 ui.erase()
                 ui.line(col("err", "■ Comando interrumpido (Ctrl+C)"))
                 return
+            _ri_tools_usadas.append("run_shell")
             ui.line(col("ok", "● ") + col("tool", lbl))
             if not QUIET and res.strip():
                 ui.line(col("dim", "  " + res[:300].replace("\n", " | ")))
@@ -1428,6 +1521,52 @@ def cmd_guard(cfg, rest):
         print("guardian desactivado (minfree restaurado, wakelock suelto)")
     else:
         cmd_status(cfg)
+
+
+def cmd_ri(cfg, rest):
+    if not ri:
+        print("matrix_ri no disponible (falta matrix_ri.py)")
+        return
+    sub = rest[0] if rest else "status"
+    if sub == "reset":
+        if os.path.isfile(ri.ESTADO_MRI):
+            os.remove(ri.ESTADO_MRI)
+            print("Estado RI reiniciado:", ri.ESTADO_MRI)
+        else:
+            print("No existia estado en:", ri.ESTADO_MRI)
+        return
+    m = ri.cargar_o_iniciar()
+    ris = m.ris()
+    if sub == "status":
+        print("RIs (%d): %s" % (len(ris), ris))
+        print("Umbrales: %s | Archivo: %s" % (m.umbrales(), ri.ESTADO_MRI))
+    elif sub == "test" and len(rest) > 1:
+        vec = ri._obtener_emb(" ".join(rest[1:]))
+        print(json.dumps(m.consultar_fusionado(vec), ensure_ascii=False, indent=2, default=str))
+    elif sub == "ask" and len(rest) > 2:
+        clase = rest[1].upper()
+        if clase not in ris:
+            print("RI no existe. Disponibles:", ris)
+            return
+        vec = ri._obtener_emb(" ".join(rest[2:]))
+        print(json.dumps(m.consultar_individual(clase, vec), ensure_ascii=False, indent=2, default=str))
+    elif sub == "auto" and len(rest) > 1:
+        frase = " ".join(rest[1:])
+        vec = ri._obtener_emb(frase)
+        ev = m.observar(vec, frase)
+        if ev.get("accion") != "NINGUNA":
+            m.guardar(ri.ESTADO_MRI)
+        print(json.dumps(ev, ensure_ascii=False, indent=2, default=str))
+    elif sub == "train" and len(rest) > 2:
+        clase = rest[1].upper()
+        frase = " ".join(rest[2:])
+        vec = ri._obtener_emb(frase)
+        m.entrenar_ejemplo(clase, vec)
+        m.consolidar(8, True)
+        m.guardar(ri.ESTADO_MRI)
+        print("Entrenado %s <- %s" % (clase, frase))
+    else:
+        print("uso: matrix ri [status | test <frase> | ask <RI> <frase> | auto <frase> | train <RI> <frase> | reset]")
 
 
 def cmd_config(cfg, args):
@@ -1625,7 +1764,7 @@ def main():
     cfg = load_cfg()
     POLICY.update(cfg["policy"])
     POLICY["auto_approve"] = True
-    cmds = ("models", "use", "serve", "stop", "status", "guard", "mem",
+    cmds = ("models", "use", "serve", "stop", "status", "guard", "mem", "ri",
             "log", "tools", "env", "config", "help", "version")
     if argv and argv[0] in cmds:
         c, rest = argv[0], argv[1:]
@@ -1650,6 +1789,8 @@ def main():
             cmd_guard(cfg, rest)
         elif c == "mem":
             cmd_mem(cfg, rest)
+        elif c == "ri":
+            cmd_ri(cfg, rest)
         elif c == "log":
             cmd_mem(cfg, ["", rest[0]] if rest else ["", "20"])
         elif c == "tools":
@@ -1701,7 +1842,11 @@ def main():
     if mem:
         _f = mem.flash_ctx()
         if _f:
-            msgs.append({"role": "system", "content": _f})
+            if str(_f).strip():
+                if msgs and msgs[0].get("role") == "system":
+                    msgs[0] = dict(msgs[0], content=(str(msgs[0].get("content", "")).rstrip() + "\n\n" + str(_f).strip()).strip())
+                else:
+                    msgs.insert(0, {"role": "system", "content": str(_f).strip()})
         mem.log("arranque", modelo=model.get("spec"), flash=bool(_f))
     texto = " ".join(a.prompt).strip()
     if not texto and not sys.stdin.isatty():
@@ -1731,6 +1876,7 @@ Gestion de modelos:
   matrix status               estado de server, RAM y config
   matrix guard [on|off|status]  guardian de RAM (root, wakelock, oom -1000)
   matrix mem [clear]          memoria flash (tarea en curso) + log reciente
+  matrix ri [subcomando]      estado, prueba o entrenamiento de Matrix-RI
   matrix log [n]              ultimos n eventos de ~/.matrix/log.jsonl
   matrix env                  imprime el entorno que se envia al modelo
   matrix tools                lista herramientas

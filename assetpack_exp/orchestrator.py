@@ -22,7 +22,7 @@ from pack_model import inspect_pack
 
 EXP_DIR = os.path.dirname(os.path.abspath(__file__))
 SHIM_SO = os.path.join(EXP_DIR, "libassetpack_mount.so")
-LLAMA_SERVER = os.path.expanduser("~/llamacpp/build/bin/llama-server")
+LLAMA_SERVER = os.path.expanduser("~/qvac-fabric-llm.cpp/build-vk/bin/llama-server")
 DEFAULT_SOCK = os.path.join(EXP_DIR, "orchestrator.sock")
 BACKEND_SOCK = os.path.join(EXP_DIR, "backend.sock")
 KV_DIR = os.path.join(EXP_DIR, "kv_cache")
